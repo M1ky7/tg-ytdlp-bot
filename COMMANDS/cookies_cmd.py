@@ -1,19 +1,24 @@
 # Command to Set Browser Cookies and Auto-Update YouTube Cookies
+from HELPERS.safe_messeger import safe_callback_answer
 from pyrogram import filters, enums
 from CONFIG.config import Config
+from CONFIG.limits import LimitsConfig
 from CONFIG.messages import safe_get_messages
 from CONFIG.logger_msg import LoggerMsg
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyParameters
 
 from HELPERS.app_instance import get_app
 
-from HELPERS.decorators import reply_with_keyboard, background_handler
+from HELPERS.decorators import reply_with_keyboard, background_handler, light_only
 from HELPERS.limitter import is_user_in_channel
-from HELPERS.logger import send_to_logger, logger, send_to_user, send_to_all
+from HELPERS.logger import send_to_logger, logger, send_to_user, send_to_all, sanitize_error_message
 from HELPERS.filesystem_hlp import create_directory
+from HELPERS.cookie_file import validate_cookie_bytes, validate_cookie_file, ensure_valid_cookie_file, write_cookie_file
+from HELPERS.ytdlp_errors import is_local_file_error, is_missing_local_file
 from HELPERS.safe_messeger import fake_message, safe_send_message, safe_edit_message_text
 from pyrogram.errors import FloodWait
 import os
+import contextlib
 from functools import lru_cache
 import json
 import requests
@@ -618,8 +623,130 @@ def get_unchecked_cookie_sources(user_id: int, cookie_urls: list) -> list:
     
     return unchecked_indices
 
+def _save_live_browser_cookies(message, user_id, services=None):
+    """Live browser cookies for a user; never raises.
+
+    The web dashboard and its browser are optional. Without them (or when anything about them fails)
+    this answers "unavailable" and the caller carries on with its usual menu / backup source.
+    """
+    try:
+        return _save_live_browser_cookies_impl(message, user_id, services)
+    except Exception as e:
+        logger.warning(f"[cookies] live browser cookies unavailable: {type(e).__name__}: {e}")
+        return "unavailable"
+
+
+def _save_live_browser_cookies_impl(message, user_id, services=None):
+    """Save the CURRENT cookies of the admin's live browser session as the user's cookie.txt.
+
+    services: None = every cookie of the session (/cookies_from_browser), else a
+    list of service names from browser_session.SERVICE_DOMAINS (the /cookie buttons).
+    Returns "saved", "empty" (browser is up but has nothing for these services) or
+    "unavailable" (feature off, browser not running, error) - callers fall back
+    to their previous behaviour in the last two cases.
+    """
+    from HELPERS import browser_session
+    if not browser_session.enabled():
+        return "unavailable"
+    user_id = str(user_id)
+    # Optional: hand the admin's logins to admins only (Config.BROWSER_COOKIES_ADMIN_ONLY = True)
+    if getattr(Config, "BROWSER_COOKIES_ADMIN_ONLY", False) and int(user_id) not in Config.ADMIN:
+        return "unavailable"
+    explicit = bool(services)                    # a /cookie button asked for one service
+    # only the five services (all their domains), never the rest of the browser session
+    services = [name for name in (services or browser_session.COOKIE_SERVICES) if name in browser_session.SERVICE_DOMAINS]
+    label = ", ".join(services) if len(services) < len(browser_session.COOKIE_SERVICES) else "YouTube, X, Instagram, VK, TikTok"
+    try:
+        if not browser_session.is_running():
+            return "unavailable"
+        content, count, domains = browser_session.export_netscape(services=services)
+    except browser_session.BrowserError as e:
+        logger.warning(f"[cookies] live browser unavailable: {e}")
+        return "unavailable"
+    except Exception as e:
+        logger.error(f"[cookies] live browser export failed: {type(e).__name__}: {e}")
+        return "unavailable"
+    if not content:
+        if explicit:                              # the caller falls back to the static file: say so, the answer differs
+            send_to_user(message, safe_get_messages(user_id).COOKIES_LIVE_BROWSER_EMPTY_MSG.format(service=label))
+        return "empty"
+    ok, reason = validate_cookie_bytes(content, require_entries=True)
+    if not ok:
+        logger.warning(f"[cookies] live browser export rejected: {reason}")
+        return "unavailable"
+    user_dir = os.path.join(".", "users", user_id)
+    create_directory(user_dir)
+    cookie_path = os.path.join(user_dir, os.path.basename(Config.COOKIE_FILE_PATH))
+    try:
+        write_cookie_file(cookie_path, content)
+    except (OSError, ValueError) as e:
+        logger.error(f"[cookies] could not write live browser cookies for {user_id}: {e}")
+        return "unavailable"
+    msgs = safe_get_messages(user_id)
+    # service + count only: the host list leaks the browser session's footprint
+    send_to_user(message, msgs.COOKIES_LIVE_BROWSER_SAVED_MSG.format(service=label, count=count))
+    send_to_logger(message, msgs.COOKIES_LIVE_BROWSER_LOG_MSG.format(user_id=user_id, service=label, count=count))
+    return "saved"
+
+
+# --------------------------------------------------------------------------------------
+# Live browser of the dashboard as a cascade step (YouTube / X / Instagram / VK / TikTok)
+# --------------------------------------------------------------------------------------
+_BROWSER_STEP_SERVICES = frozenset({"youtube", "twitter", "instagram", "vk", "tiktok"})
+
+
+def _export_live_browser_cookies(user_id, service):
+    """Cookies of ONE service from the dashboard's live browser -> a per-attempt temp file path.
+
+    None whenever the step does not apply: unknown service, feature off, browser not running,
+    nothing logged in for the service, invalid export, any error. Never raises. The user's own
+    cookie.txt is never touched - callers delete the temp file after the attempt.
+    """
+    if service not in _BROWSER_STEP_SERVICES:
+        return None
+    try:
+        from HELPERS import browser_session
+        if not browser_session.enabled():
+            return None
+        if getattr(Config, "BROWSER_COOKIES_ADMIN_ONLY", False) and int(user_id) not in Config.ADMIN:
+            return None
+        if not browser_session.is_running():
+            return None
+        content, count, _domains = browser_session.export_netscape(services=[service])
+        if not content or not count:
+            return None
+        if not validate_cookie_bytes(content, require_entries=True)[0]:
+            logger.warning(f"[COOKIES] live browser export for {service} rejected (invalid Netscape)")
+            return None
+        user_dir = os.path.join("users", str(user_id))
+        create_directory(user_dir)
+        import uuid
+        path = os.path.join(user_dir, f"temp_browser_{service}_{uuid.uuid4().hex[:8]}_cookie.txt")
+        write_cookie_file(path, content)
+        logger.info(f"[COOKIES] live browser: {count} {service} cookies for a download attempt (user {user_id})")
+        return path
+    except Exception as e:
+        # BrowserError (not running) is routine; everything else is logged but never breaks a download
+        logger.info(f"[COOKIES] live browser step skipped for {service}: {type(e).__name__}: {e}")
+        return None
+
+
+@contextlib.contextmanager
+def _live_browser_cookie_file(user_id, service):
+    """`with _live_browser_cookie_file(uid, 'twitter') as path:` - path or None; the file is removed on exit."""
+    path = _export_live_browser_cookies(user_id, service)
+    try:
+        yield path
+    finally:
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
 @app.on_message(filters.command("cookies_from_browser") & filters.private)
-@background_handler(label="cookies_from_browser")
+@background_handler(label="cookies_from_browser", heavy_if=light_only)
 def cookies_from_browser(app, message):
     """
     Позволяет пользователю выбрать браузер для извлечения куки.
@@ -661,6 +788,11 @@ def cookies_from_browser(app, message):
     # Path to the User's Directory, E.G. "./users/1234567"
     user_dir = os.path.join(".", "users", str(user_id))
     create_directory(user_dir)  # Ensure The User's Folder Exists
+
+    # The admin's live, logged-in browser session (dashboard "Browser" tab) wins:
+    # its current cookies, from every tab and service, are taken on each call.
+    if _save_live_browser_cookies(message, user_id) == "saved":
+        return
 
     # Dictionary with Browsers and Their Paths
     browsers = {
@@ -733,6 +865,8 @@ def cookies_from_browser(app, message):
 
 # Callback Handler for Browser Selection
 @app.on_callback_query(filters.regex(r"^browser_choice\|"))
+# heavy (download/network): own pool, never the dispatcher threads
+@background_handler(label="browser_choice_callback")
 def browser_choice_callback(app, callback_query):
     """
     Обрабатывает выбор браузера для извлечения куки.
@@ -759,7 +893,7 @@ def browser_choice_callback(app, callback_query):
             callback_query.message.delete()
         except Exception:
             callback_query.edit_message_reply_markup(reply_markup=None)
-        callback_query.answer(safe_get_messages(user_id).COOKIES_MENU_CLOSED_MSG)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_MENU_CLOSED_MSG)
         send_to_logger(callback_query.message, safe_get_messages(user_id).COOKIES_BROWSER_SELECTION_CLOSED_LOG_MSG)
         return
 
@@ -768,7 +902,7 @@ def browser_choice_callback(app, callback_query):
         fallback_url = getattr(Config, "COOKIE_URL", None)
         if not fallback_url:
             safe_edit_message_text(callback_query.message.chat.id, callback_query.message.id, safe_get_messages(user_id).COOKIES_NO_BROWSERS_NO_URL_MSG)
-            callback_query.answer(safe_get_messages(user_id).COOKIES_NO_REMOTE_URL_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_NO_REMOTE_URL_MSG)
             return
 
         # Update message to show downloading
@@ -780,28 +914,27 @@ def browser_choice_callback(app, callback_query):
                 # basic validation
                 if not fallback_url.lower().endswith('.txt'):
                     safe_edit_message_text(callback_query.message.chat.id, callback_query.message.id, safe_get_messages(user_id).COOKIE_FALLBACK_URL_NOT_TXT_MSG)
-                    callback_query.answer(safe_get_messages(user_id).COOKIES_INVALID_FILE_FORMAT_MSG)
+                    safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_INVALID_FILE_FORMAT_MSG)
                     return
                 if len(content or b"") > 100 * 1024:
                     safe_edit_message_text(callback_query.message.chat.id, callback_query.message.id, safe_get_messages(user_id).COOKIE_FALLBACK_TOO_LARGE_MSG)
-                    callback_query.answer(safe_get_messages(user_id).COOKIES_FILE_TOO_LARGE_CALLBACK_MSG)
+                    safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_FILE_TOO_LARGE_CALLBACK_MSG)
                     return
-                with open(cookie_file, "wb") as f:
-                    f.write(content)
+                write_cookie_file(cookie_file, content)
                 safe_edit_message_text(callback_query.message.chat.id, callback_query.message.id, safe_get_messages(user_id).COOKIE_YT_FALLBACK_SAVED_MSG)
-                callback_query.answer(safe_get_messages(user_id).COOKIES_DOWNLOADED_SUCCESSFULLY_MSG)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_DOWNLOADED_SUCCESSFULLY_MSG)
                 send_to_logger(callback_query.message, safe_get_messages(user_id).COOKIES_FALLBACK_SUCCESS_LOG_MSG)
             else:
                 if status is not None:
                     safe_edit_message_text(callback_query.message.chat.id, callback_query.message.id, safe_get_messages(user_id).COOKIE_FALLBACK_UNAVAILABLE_MSG.format(status=status))
-                    callback_query.answer(safe_get_messages(user_id).COOKIES_SERVER_ERROR_MSG.format(status=status))
+                    safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_SERVER_ERROR_MSG.format(status=status))
                 else:
                     safe_edit_message_text(callback_query.message.chat.id, callback_query.message.id, safe_get_messages(user_id).COOKIE_FALLBACK_ERROR_MSG)
-                    callback_query.answer(safe_get_messages(user_id).COOKIES_DOWNLOAD_FAILED_MSG)
+                    safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_DOWNLOAD_FAILED_MSG)
                 send_to_logger(callback_query.message, safe_get_messages(user_id).COOKIES_FALLBACK_FAILED_LOG_MSG.format(status=status))
         except Exception as e:
             safe_edit_message_text(callback_query.message.chat.id, callback_query.message.id, safe_get_messages(user_id).COOKIE_FALLBACK_UNEXPECTED_MSG)
-            callback_query.answer(safe_get_messages(user_id).COOKIES_UNEXPECTED_ERROR_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_UNEXPECTED_ERROR_MSG)
             send_to_logger(callback_query.message, safe_get_messages(user_id).COOKIES_FALLBACK_UNEXPECTED_ERROR_LOG_MSG.format(error_type=type(e).__name__, error=str(e)))
         return
 
@@ -819,6 +952,10 @@ def browser_choice_callback(app, callback_query):
         "vivaldi": "~/.config/vivaldi/",
         "whale": ["~/.config/Whale/", "~/.config/naver-whale/"]
     }
+    if browser_option not in browsers:
+        # Only the names offered in the menu; never pass arbitrary callback data to yt-dlp
+        safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_BROWSER_NOT_INSTALLED_CALLBACK_MSG)
+        return
     path = browsers.get(browser_option)
     # If the browser is not installed, we inform the user and do not execute the command
     if (browser_option == "safari") or (
@@ -826,7 +963,7 @@ def browser_choice_callback(app, callback_query):
     ) or (isinstance(path, str) and not os.path.exists(os.path.expanduser(path))):
         safe_edit_message_text(callback_query.message.chat.id, callback_query.message.id, safe_get_messages(user_id).COOKIES_BROWSER_NOT_INSTALLED_MSG.format(browser=browser_option.capitalize()))
         try:
-            callback_query.answer(safe_get_messages(user_id).COOKIES_BROWSER_NOT_INSTALLED_CALLBACK_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_BROWSER_NOT_INSTALLED_CALLBACK_MSG)
         except Exception:
             pass
         send_to_logger(callback_query.message, safe_get_messages(user_id).COOKIES_BROWSER_NOT_INSTALLED_LOG_MSG.format(browser=browser_option))
@@ -844,7 +981,7 @@ def browser_choice_callback(app, callback_query):
         send_to_logger(callback_query.message,
                        f"Failed to save cookies using browser {browser_option}: {e}")
 
-    callback_query.answer(safe_get_messages(user_id).COOKIES_BROWSER_CHOICE_UPDATED_MSG)
+    safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_BROWSER_CHOICE_UPDATED_MSG)
 
 #############################################################################################################################
 
@@ -871,35 +1008,46 @@ def save_my_cookie(app, message):
     if message.document.file_size > 100 * 1024:
         send_to_all(message, safe_get_messages(user_id).COOKIES_FILE_TOO_LARGE_MSG)
         return
-    # Check extension
-    if not message.document.file_name.lower().endswith('.txt'):
+    # Check extension (documents may come without a file name)
+    if not (message.document.file_name or '').lower().endswith('.txt'):
         send_to_all(message, safe_get_messages(user_id).COOKIES_INVALID_FORMAT_MSG)
         return
     # Download the file to a temporary folder to check the contents
     import tempfile
     with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_path = os.path.join(tmpdir, message.document.file_name)
+        # Fixed name: the sender-controlled file name never becomes part of a path
+        tmp_path = os.path.join(tmpdir, "upload.txt")
         app.download_media(message, file_name=tmp_path)
         try:
-            with open(tmp_path, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.read(4096)  # read only the first 4 KB
-                if '# Netscape HTTP Cookie File' not in content:
-                    send_to_all(message, safe_get_messages(user_id).COOKIES_INVALID_COOKIE_MSG)
-                    return
-        except Exception as e:
+            with open(tmp_path, 'rb') as f:
+                raw_cookie = f.read()
+        except OSError as e:
             send_to_all(message, safe_get_messages(user_id).COOKIES_ERROR_READING_MSG.format(error=e))
+            return
+        # yt-dlp requires the Netscape header on the FIRST line; a header found
+        # further down passed the old substring check but was rejected on every
+        # request (issue #478).
+        cookie_ok, cookie_reason = validate_cookie_bytes(raw_cookie, require_entries=True)
+        if not cookie_ok:
+            logger.info(f"[cookies] Rejected uploaded cookie file for user {user_id}: {cookie_reason}")
+            send_to_all(message, safe_get_messages(user_id).COOKIES_INVALID_COOKIE_MSG)
             return
         # If all checks are passed - save the file to the user's folder
         user_folder = f"./users/{user_id}"
         create_directory(user_folder)
         cookie_filename = os.path.basename(Config.COOKIE_FILE_PATH)
         cookie_file_path = os.path.join(user_folder, cookie_filename)
-        import shutil
-        shutil.copyfile(tmp_path, cookie_file_path)
+        try:
+            write_cookie_file(cookie_file_path, raw_cookie)
+        except OSError as e:
+            send_to_all(message, safe_get_messages(user_id).COOKIES_ERROR_READING_MSG.format(error=e))
+            return
     send_to_user(message, safe_get_messages(user_id).COOKIES_FILE_SAVED_MSG)
     send_to_logger(message, safe_get_messages(user_id).COOKIES_FILE_SAVED_USER_LOG_MSG.format(user_id=user_id))
 
 @app.on_callback_query(filters.regex(r"^download_cookie\|"))
+# heavy (download/network): own pool, never the dispatcher threads
+@background_handler(label="download_cookie_callback")
 def download_cookie_callback(app, callback_query):
     """
     Обрабатывает выбор сервиса для скачивания куки.
@@ -926,32 +1074,36 @@ def download_cookie_callback(app, callback_query):
         )
         download_and_validate_youtube_cookies(app, callback_query, user_id=user_id)
     elif data == "instagram":
-        download_and_save_cookie(app, callback_query, Config.INSTAGRAM_COOKIE_URL, "instagram")
+        if _save_live_browser_cookies(callback_query.message, user_id, ["instagram"]) != "saved":
+            download_and_save_cookie(app, callback_query, Config.INSTAGRAM_COOKIE_URL, "instagram")
     elif data == "twitter":
-        download_and_save_cookie(app, callback_query, Config.TWITTER_COOKIE_URL, "twitter")
+        if _save_live_browser_cookies(callback_query.message, user_id, ["twitter"]) != "saved":
+            download_and_save_cookie(app, callback_query, Config.TWITTER_COOKIE_URL, "twitter")
     elif data == "tiktok":
-        download_and_save_cookie(app, callback_query, Config.TIKTOK_COOKIE_URL, "tiktok")
+        if _save_live_browser_cookies(callback_query.message, user_id, ["tiktok"]) != "saved":
+            download_and_save_cookie(app, callback_query, Config.TIKTOK_COOKIE_URL, "tiktok")
     elif data == "vk":
-        download_and_save_cookie(app, callback_query, Config.VK_COOKIE_URL, "vk")
+        if _save_live_browser_cookies(callback_query.message, user_id, ["vk"]) != "saved":
+            download_and_save_cookie(app, callback_query, Config.VK_COOKIE_URL, "vk")
     elif data == "check_cookie":
         try:
             # Run cookie checking directly using a fake message
             checking_cookie_file(app, fake_message(Config.CHECK_COOKIE_COMMAND, user_id))
             try:
-                app.answer_callback_query(callback_query.id)
+                safe_callback_answer(callback_query)
             except Exception:
                 pass
         except Exception as e:
             logger.error(LoggerMsg.COOKIES_FAILED_START_BROWSER_LOG_MSG.format(e=e))
             try:
-                app.answer_callback_query(callback_query.id, safe_get_messages(user_id).COOKIES_FAILED_RUN_CHECK_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_FAILED_RUN_CHECK_MSG, show_alert=False)
             except Exception:
                 pass
     #elif data == "facebook":
         #download_and_save_cookie(app, callback_query, Config.FACEBOOK_COOKIE_URL, "facebook")
     elif data == "own":
         try:
-            app.answer_callback_query(callback_query.id)
+            safe_callback_answer(callback_query)
         except Exception:
             pass
         keyboard = InlineKeyboardMarkup([
@@ -973,13 +1125,13 @@ def download_cookie_callback(app, callback_query):
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
             try:
-                app.answer_callback_query(callback_query.id, safe_get_messages(user_id).COOKIES_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
         except Exception as e:
             logger.error(LoggerMsg.COOKIES_FAILED_START_BROWSER_LOG_MSG.format(e=e))
             try:
-                app.answer_callback_query(callback_query.id, safe_get_messages(user_id).COOKIES_FAILED_OPEN_BROWSER_MSG, show_alert=True)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_FAILED_OPEN_BROWSER_MSG, show_alert=True)
             except Exception:
                 pass
     elif data == "close":
@@ -987,7 +1139,7 @@ def download_cookie_callback(app, callback_query):
             callback_query.message.delete()
         except Exception:
             callback_query.edit_message_reply_markup(reply_markup=None)
-        callback_query.answer(safe_get_messages(user_id).COOKIES_MENU_CLOSED_MSG)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_MENU_CLOSED_MSG)
         return
 
 @app.on_callback_query(filters.regex(r"^save_as_cookie_hint\|"))
@@ -1006,7 +1158,7 @@ def save_as_cookie_hint_callback(app, callback_query):
             callback_query.message.delete()
         except Exception:
             callback_query.edit_message_reply_markup(reply_markup=None)
-        callback_query.answer(safe_get_messages(user_id).COOKIES_HINT_CLOSED_MSG)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).COOKIES_HINT_CLOSED_MSG)
         send_to_logger(callback_query.message, safe_get_messages(user_id).COOKIES_SAVE_AS_HINT_CLOSED_MSG)
         return
 
@@ -1026,9 +1178,10 @@ def checking_cookie_file(app, message):
     file_path = os.path.join("users", user_id, cookie_filename)
 
     if os.path.exists(file_path):
-        with open(file_path, "r", encoding="utf-8") as cookie:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as cookie:
             cookie_content = cookie.read()
-        if cookie_content.startswith("# Netscape HTTP Cookie File"):
+        # Same header rule yt-dlp applies ("#( Netscape)? HTTP Cookie File" on line 1)
+        if validate_cookie_file(file_path)[0]:
             # Check the functionality of YouTube cookies
             from HELPERS.safe_messeger import safe_send_message
             initial_msg = safe_send_message(message.chat.id, safe_get_messages(user_id).COOKIES_FILE_EXISTS_MSG, parse_mode=enums.ParseMode.HTML)
@@ -1310,8 +1463,7 @@ def download_and_save_cookie(app, callback_query, url, service):
             create_directory(user_dir)
             cookie_filename = os.path.basename(Config.COOKIE_FILE_PATH)
             file_path = os.path.join(user_dir, cookie_filename)
-            with open(file_path, "wb") as cf:
-                cf.write(content)
+            write_cookie_file(file_path, content)
             send_to_user(callback_query.message, safe_get_messages(user_id).COOKIES_FILE_DOWNLOADED_MSG.format(service=service.capitalize()))
             send_to_logger(callback_query.message, safe_get_messages(user_id).COOKIES_SERVICE_FILE_DOWNLOADED_LOG_MSG.format(service=service.capitalize(), user_id=user_id))
         else:
@@ -1342,7 +1494,9 @@ def save_as_cookie_file(app, message):
         message: Сообщение с куки
     """
     user_id = str(message.chat.id)
-    content = message.text[len(Config.SAVE_AS_COOKIE_COMMAND):].strip()
+    content = message.text[len(Config.SAVE_AS_COOKIE_COMMAND):]
+    # "/save_as_cookie@BotName ..." in groups: drop the bot mention
+    content = re.sub(r'^@\w+', '', content).strip()
     new_cookie = ""
 
     if content.startswith("```"):
@@ -1361,9 +1515,20 @@ def save_as_cookie_file(app, message):
     processed_lines = []
     for line in new_cookie.splitlines():
         if "\t" not in line:
-            line = re.sub(r' {2,}', '\t', line)
+            parts = line.split()
+            if (len(parts) == 7 and parts[1] in ('TRUE', 'FALSE') and parts[3] in ('TRUE', 'FALSE')):
+                # Telegram clients may turn the tabs into single spaces too
+                line = "\t".join(parts)
+            else:
+                line = re.sub(r' {2,}', '\t', line)
         processed_lines.append(line)
     final_cookie = "\n".join(processed_lines)
+    # Pasted cookies often lack the "# Netscape HTTP Cookie File" header that
+    # yt-dlp requires on line 1 (issue #478): add it, then validate.
+    if final_cookie and not validate_cookie_bytes(final_cookie.encode("utf-8"), require_entries=False)[0]:
+        final_cookie = "# Netscape HTTP Cookie File\n" + final_cookie
+    if final_cookie and not validate_cookie_bytes(final_cookie.encode("utf-8"), require_entries=True)[0]:
+        final_cookie = ""
 
     if final_cookie:
         send_to_all(message, safe_get_messages(user_id).COOKIES_USER_PROVIDED_MSG)
@@ -1371,9 +1536,12 @@ def save_as_cookie_file(app, message):
         create_directory(user_dir)
         cookie_filename = os.path.basename(Config.COOKIE_FILE_PATH)
         file_path = os.path.join(user_dir, cookie_filename)
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(final_cookie)
-        send_to_user(message, safe_get_messages(user_id).COOKIES_SUCCESSFULLY_UPDATED_MSG.format(final_cookie=final_cookie))
+        write_cookie_file(file_path, final_cookie)
+        # HTML-escaped and capped: a raw "&"/"<" in a value broke the HTML message,
+        # and the 4000-char cut of safe_send_message could split the <code> tag
+        import html as _html
+        preview = final_cookie if len(final_cookie) <= 3000 else final_cookie[:3000] + "\n…"
+        send_to_user(message, safe_get_messages(user_id).COOKIES_SUCCESSFULLY_UPDATED_MSG.format(final_cookie=_html.escape(preview)))
         send_to_logger(message, safe_get_messages(user_id).COOKIES_FILE_UPDATED_LOG_MSG.format(user_id=user_id))
     else:
         send_to_user(message, safe_get_messages(user_id).COOKIES_NOT_VALID_MSG)
@@ -1390,6 +1558,10 @@ def test_youtube_cookies_on_url(cookie_file_path: str, url: str, user_id: int | 
     Returns:
         bool: True если куки работают на этом URL, False если нет
     """
+    if not ensure_valid_cookie_file(cookie_file_path):
+        # Missing, or broken and now quarantined (issue #478)
+        logger.info(f"[cookies] Cookie file {cookie_file_path} is missing or invalid, skipping URL test")
+        return False
     try:
         ydl_opts = {
             'quiet': True,
@@ -1400,9 +1572,9 @@ def test_youtube_cookies_on_url(cookie_file_path: str, url: str, user_id: int | 
             # Нас интересует только возможность извлечь info с активными куками.
             'ignore_no_formats_error': True,
             'cookiefile': cookie_file_path,
-            'extractor_args': {
-                'youtube': {'player_client': ['tv']}
-            },
+            # player_client не форсируем: с 2026-11 YouTube отдаёт tv-клиенту с WARP-egress
+            # только storyboard-форматы (sb*), из-за чего валидные куки браковались
+            # ("session is not authenticated"). Реальные загрузки клиент тоже не форсируют.
             'retries': 2,
             'extractor_retries': 1,
         }
@@ -1438,10 +1610,22 @@ def test_youtube_cookies_on_url(cookie_file_path: str, url: str, user_id: int | 
         # Форматы здесь проверяем мягко: даже если их мало, это чаще проблема формата/PO,
         # а не самих кук, поэтому не считаем это падением теста.
         formats = info.get('formats', [])
+        # Storyboard-only formats (sb0/sb1/... — preview thumbnails) are served
+        # to completely unauthenticated clients. When they are the ONLY formats
+        # returned, the session is effectively logged out / bot-flagged and the
+        # download itself will fail: treat that as a failed test (observed in
+        # production: "test passed - 4 formats available" where all 4 were sb0-sb3).
+        _downloadable = [f for f in formats if not str(f.get('format_id', '')).startswith('sb')]
+        if formats and not _downloadable:
+            logger.warning(
+                f"Cookie test: only storyboard formats ({[f.get('format_id') for f in formats]}) "
+                f"available for {cookie_file_path} - session is not authenticated, treating as failed"
+            )
+            return False
         if len(formats) < 1:
             logger.warning(LoggerMsg.COOKIES_YOUTUBE_TEST_FAILED_INSUFFICIENT_FORMATS_LOG_MSG.format(formats_count=len(formats), cookie_file_path=cookie_file_path))
             # Но всё равно считаем куки рабочими, раз info извлекается.
-        
+
         logger.info(LoggerMsg.COOKIES_YOUTUBE_COOKIES_WORK_LOG_MSG.format(cookie_file_path=cookie_file_path))
         return True
         
@@ -1471,6 +1655,10 @@ def test_youtube_cookies(cookie_file_path: str, user_id: int | None = None) -> b
     Returns:
         bool: True если куки работают корректно, False если нет
     """
+    if not ensure_valid_cookie_file(cookie_file_path):
+        # Missing, or broken and now quarantined (issue #478)
+        logger.info(f"[cookies] Cookie file {cookie_file_path} is missing or invalid, skipping test")
+        return False
     try:
         # Test URL - use a short YouTube video for testing
         test_url = Config.YOUTUBE_COOKIE_TEST_URL
@@ -1484,9 +1672,8 @@ def test_youtube_cookies(cookie_file_path: str, user_id: int | None = None) -> b
             # We only need to check if info can be extracted, not if formats can be processed
             'ignore_no_formats_error': True,  # Ignore format errors - we only check if info is extractable
             'cookiefile': cookie_file_path,
-            'extractor_args': {
-                'youtube': {'player_client': ['tv']}
-            },
+            # player_client не форсируем (см. комментарий в test_youtube_cookies_on_url):
+            # tv-клиент с WARP-egress получает только sb*-форматы => ложный "expired"
             'retries': 3,
             'extractor_retries': 2,
         }
@@ -1563,6 +1750,17 @@ def test_youtube_cookies(cookie_file_path: str, user_id: int | None = None) -> b
             
         # Проверяем количество форматов (должно быть достаточно для выбора)
         # Only check if formats exist - if they don't, we already handled that above
+        # Storyboard-only (sb*) formats are served to unauthenticated clients too;
+        # without a real video/audio format the session cannot download anything,
+        # so the test must fail (see test_youtube_cookies_on_url).
+        _downloadable_formats = [f for f in formats if not str(f.get('format_id', '')).startswith('sb')]
+        if formats and not _downloadable_formats:
+            logger.warning(
+                f"Cookie test: only storyboard formats ({[f.get('format_id') for f in formats]}) "
+                f"available for {cookie_file_path} - session is not authenticated, treating as failed"
+            )
+            return False
+        formats = _downloadable_formats or formats
         formats_count = len(formats) if formats else 0
         if formats_count > 0 and formats_count < 3:  # Минимум 3 формата для выбора (только если форматы есть)
             logger.warning(LoggerMsg.COOKIES_YOUTUBE_TEST_FAILED_TOO_FEW_FORMATS_LOG_MSG.format(formats_count=formats_count, cookie_file_path=cookie_file_path))
@@ -1617,9 +1815,7 @@ def test_youtube_cookies(cookie_file_path: str, user_id: int | None = None) -> b
                     'noplaylist': True,
                     'ignore_no_formats_error': True,
                     'cookiefile': cookie_file_path,
-                    'extractor_args': {
-                        'youtube': {'player_client': ['tv']}
-                    },
+                    # player_client не форсируем (см. test_youtube_cookies_on_url)
                     'retries': 2,
                     'extractor_retries': 1,
                     'socket_timeout': 60,
@@ -1913,8 +2109,7 @@ def download_and_validate_youtube_cookies(app, message, selected_index: int | No
                 continue
             
             # Save cookies to a temporary file
-            with open(cookie_file_path, "wb") as cf:
-                cf.write(content)
+            write_cookie_file(cookie_file_path, content)
             
             # Update message about testing
             update_message(safe_get_messages(user_id).COOKIES_DOWNLOADING_TESTING_MSG.format(attempt=attempt_number, total=len(indices)), user_id)
@@ -1998,7 +2193,7 @@ def ensure_working_youtube_cookies(user_id: int) -> bool:
             # Проверяем, не активна ли уже задача для этого пользователя
             if not cache_entry.get('active', False):
                 # Check if cookie file still exists and hasn't changed
-                if os.path.exists(cache_entry['cookie_path']):
+                if ensure_valid_cookie_file(cache_entry['cookie_path']):
                     logger.info(LoggerMsg.COOKIES_YOUTUBE_CACHE_VALID_LOG_MSG.format(user_id=user_id, cache_duration=LimitsConfig.COOKIE_CACHE_DURATION))
                     return cache_entry['result']
                 else:
@@ -2085,8 +2280,7 @@ def ensure_working_youtube_cookies(user_id: int) -> bool:
                     continue
                 
                 # Сохраняем куки
-                with open(cookie_file_path, "wb") as cf:
-                    cf.write(content)
+                write_cookie_file(cookie_file_path, content)
                 
                 # Проверяем работоспособность
                 if test_youtube_cookies(cookie_file_path, user_id=user_id):
@@ -2537,8 +2731,9 @@ def retry_download_with_proxy(user_id: int, url: str, download_func, *args, erro
                         failed_for_task.add(proxy_url)
                         
                 except Exception as e:
-                    error_text = str(e)
-                    logger.warning(f"Failed with proxy {i+1}/{len(proxies_to_try)} ({proxy_country}, {proxy_type}): {error_text[:200]}")
+                    # yt-dlp errors can quote the proxy URL with its credentials: mask before truncating
+                    error_text = sanitize_error_message(str(e))
+                    logger.warning(f"Failed with proxy {i+1}/{len(proxies_to_try)} ({proxy_country}, {proxy_type}): {type(e).__name__}: {error_text[:200]}")
                     failed_for_task.add(proxy_url)
                     continue
             
@@ -2586,7 +2781,9 @@ def retry_download_with_proxy(user_id: int, url: str, download_func, *args, erro
             else:
                 proxy_url = f"http://{proxy_config['ip']}:{proxy_config['port']}"
         
-        logger.info(LoggerMsg.COOKIES_YOUTUBE_RETRY_PROXY_URL_LOG_MSG.format(proxy_url=proxy_url))
+        # log the endpoint only: proxy_url may carry the proxy login and password
+        logger.info(LoggerMsg.COOKIES_YOUTUBE_RETRY_PROXY_URL_LOG_MSG.format(
+            proxy_url=f"{proxy_config.get('type')}://{proxy_config.get('ip')}:{proxy_config.get('port')}"))
         
         # Повторяем скачивание с прокси
         try:
@@ -2622,6 +2819,52 @@ def retry_download_with_proxy(user_id: int, url: str, download_func, *args, erro
     except Exception as e:
         logger.error(LoggerMsg.COOKIES_YOUTUBE_RETRY_PROXY_SETUP_ERROR_LOG_MSG.format(user_id=user_id, e=e))
         return None
+
+def _call_with_cookie_override(cookie_path, download_func, *args, **kwargs):
+    """Run download_func with a thread-local cookie override (issue #468).
+
+    The retry below writes fresh cookies to users/<uid>/cookie.txt, but the
+    audio download closure kept using the cookie path chosen before the retry
+    (users/<uid>/downloads/<task>/cookie.txt). When that task dir was gone,
+    every retry failed with the same ENOENT (8x per task). The audio path
+    honours threading.current_thread().cookiefile_override (issue #383), so
+    each retry now really uses the cookie file it has just validated.
+    """
+    import threading
+    if not ensure_valid_cookie_file(cookie_path):
+        raise FileNotFoundError(2, 'Cookie file missing or invalid before retry', cookie_path)
+    thread = threading.current_thread()
+    had_override = hasattr(thread, 'cookiefile_override')
+    previous = getattr(thread, 'cookiefile_override', None)
+    thread.cookiefile_override = cookie_path
+    try:
+        return download_func(*args, **kwargs)
+    finally:
+        if had_override:
+            thread.cookiefile_override = previous
+        else:
+            del thread.cookiefile_override
+
+
+def _is_local_cookie_failure(error) -> bool:
+    """Deterministic local file problem (ENOENT, disk quota, broken cookie file):
+    retrying with another cookie source cannot help (issues #468, #478)."""
+    import errno as _errno
+    if isinstance(error, OSError) and getattr(error, 'errno', None) in (
+            _errno.ENOENT, _errno.ENOSPC, getattr(_errno, 'EDQUOT', 122), _errno.EACCES, _errno.EROFS):
+        return True
+    text = str(error)
+    return is_local_file_error(text) or is_missing_local_file(text)
+
+
+def _rotate_warp_ip(reason: str) -> None:
+    """New WARP egress IPv6 before the next cookie source / retry (no-op without WARP)."""
+    try:
+        from HELPERS.warp_tunnel import rotate_current_task
+        rotate_current_task(reason)
+    except Exception as e:  # rotation is best effort, never breaks the cascade
+        logger.debug(f"WARP rotation skipped: {e}")
+
 
 def retry_download_with_different_cookies(user_id: int, url: str, download_func, *args, **kwargs):
     """
@@ -2659,7 +2902,27 @@ def retry_download_with_different_cookies(user_id: int, url: str, download_func,
     
     try:
         logger.info(LoggerMsg.COOKIES_YOUTUBE_RETRY_DIFFERENT_COOKIES_LOG_MSG.format(user_id=user_id))
-        
+
+        # Live browser session of the dashboard first: freshest cookies, no cookie-server
+        # request and not counted against the hourly source-rotation limit. Skipped when the
+        # user routes through an own proxy (the browser's cookies belong to another IP).
+        if not proxy_enabled:
+            with _live_browser_cookie_file(user_id, 'youtube') as browser_cookie:
+                if browser_cookie:
+                    try:
+                        result = _call_with_cookie_override(browser_cookie, download_func, *args, **kwargs)
+                        if result is not None:
+                            logger.info(f"Download successful with live browser cookies for user {user_id}")
+                            return result
+                    except Exception as e:
+                        if _is_local_cookie_failure(e):
+                            logger.warning(f"Local file error with live browser cookies for user {user_id}, stopping cookie retry: {e}")
+                            return None
+                        if not is_youtube_cookie_error(str(e)):
+                            logger.info(f"Live browser cookies: error is not cookie-related for user {user_id}, stopping cookie retry")
+                            return None
+                        logger.warning(f"Live browser cookies refused for user {user_id}: {e}")
+
         # Проверяем лимит попыток перебора YouTube куки
         if not check_youtube_cookie_retry_limit(user_id):
             logger.warning(f"YouTube cookie retry limit exceeded for user {user_id}")
@@ -2674,11 +2937,12 @@ def retry_download_with_different_cookies(user_id: int, url: str, download_func,
         if proxy_enabled:
             logger.info(f"Proxy is enabled for user {user_id}, limiting cookie retry to user's cookies only")
             
-            # Сначала пробуем куки пользователя, если они есть
-            if os.path.exists(cookie_file_path):
+            # Сначала пробуем куки пользователя, если они есть и валидны
+            # (broken files are quarantined instead of reused - issue #478)
+            if ensure_valid_cookie_file(cookie_file_path):
                 logger.info(f"Trying user's existing cookies for user {user_id}")
                 try:
-                    result = download_func(*args, **kwargs)
+                    result = _call_with_cookie_override(cookie_file_path, download_func, *args, **kwargs)
                     if result is not None:
                         logger.info(f"Download successful with user's cookies for user {user_id}")
                         return result
@@ -2695,13 +2959,13 @@ def retry_download_with_different_cookies(user_id: int, url: str, download_func,
             logger.info(f"Trying first cookie source for user {user_id} (proxy mode)")
             try:
                 ok, status, content, err = _download_content(cookie_urls[0], timeout=30, user_id=user_id)
-                if ok and content and len(content) <= 100 * 1024 and cookie_urls[0].lower().endswith('.txt'):
-                    with open(cookie_file_path, "wb") as cf:
-                        cf.write(content)
+                if (ok and content and len(content) <= 100 * 1024 and cookie_urls[0].lower().endswith('.txt')
+                        and validate_cookie_bytes(content)[0]):
+                    write_cookie_file(cookie_file_path, content)
                     if test_youtube_cookies(cookie_file_path, user_id=user_id):
                         logger.info(f"First cookie source works for user {user_id}")
                         try:
-                            result = download_func(*args, **kwargs)
+                            result = _call_with_cookie_override(cookie_file_path, download_func, *args, **kwargs)
                             if result is not None:
                                 logger.info(f"Download successful with first cookie source for user {user_id}")
                                 return result
@@ -2709,6 +2973,12 @@ def retry_download_with_different_cookies(user_id: int, url: str, download_func,
                             logger.warning(f"Download failed with first cookie source for user {user_id}: {e}")
                     if os.path.exists(cookie_file_path):
                         os.remove(cookie_file_path)
+            except requests.exceptions.RequestException as e:
+                logger.error(f"Error processing first cookie source for user {user_id}: {e}")
+            except OSError as e:
+                # Local write failure (disk quota / missing dir): not retryable
+                logger.warning(f"Cannot write cookie file for user {user_id}, aborting cookie retry: {e}")
+                return None
             except Exception as e:
                 logger.error(f"Error processing first cookie source for user {user_id}: {e}")
             
@@ -2753,6 +3023,9 @@ def retry_download_with_different_cookies(user_id: int, url: str, download_func,
         
         # Пробуем каждый источник куков
         for attempt, idx in enumerate(indices, 1):
+            # every source gets its own egress IP: the failure that brought us here
+            # (and the previous source's check) already counted against the old one
+            _rotate_warp_ip(f"youtube cookie source {idx + 1} user={user_id}")
             try:
                 logger.info(LoggerMsg.COOKIES_YOUTUBE_RETRY_ATTEMPT_LOG_MSG.format(attempt=attempt, total_attempts=len(indices), source_index=idx + 1, user_id=user_id))
                 
@@ -2780,9 +3053,19 @@ def retry_download_with_different_cookies(user_id: int, url: str, download_func,
                     logger.warning(LoggerMsg.COOKIES_YOUTUBE_RETRY_FILE_TOO_LARGE_LOG_MSG.format(source_index=idx + 1, file_size=content_size))
                     continue
                 
-                # Сохраняем куки
-                with open(cookie_file_path, "wb") as cf:
-                    cf.write(content)
+                # Never save a source that yt-dlp would reject (issue #478)
+                content_ok, content_reason = validate_cookie_bytes(content)
+                if not content_ok:
+                    logger.warning(f"Cookie source {idx + 1} is not a valid Netscape cookie file ({content_reason}), skipping")
+                    continue
+
+                # Сохраняем куки атомарно. Ошибка записи (disk quota, ENOENT)
+                # детерминирована - следующие источники упадут так же (issue #468)
+                try:
+                    write_cookie_file(cookie_file_path, content)
+                except OSError as write_e:
+                    logger.warning(f"Cannot write cookie file {cookie_file_path} for user {user_id}, aborting cookie retry (non-retryable): {write_e}")
+                    return None
                 
                 # Проверяем работоспособность
                 if test_youtube_cookies(cookie_file_path, user_id=user_id):
@@ -2796,15 +3079,18 @@ def retry_download_with_different_cookies(user_id: int, url: str, download_func,
                         'cookie_path': cookie_file_path
                     }
                     
-                    # Повторяем скачивание
+                    # Повторяем скачивание именно с этими куками (issue #468)
                     try:
-                        result = download_func(*args, **kwargs)
+                        result = _call_with_cookie_override(cookie_file_path, download_func, *args, **kwargs)
                         if result is not None:
                             logger.info(LoggerMsg.COOKIES_YOUTUBE_RETRY_SUCCESS_LOG_MSG.format(source_index=idx + 1, user_id=user_id))
                             return result
                         else:
                             logger.warning(LoggerMsg.COOKIES_YOUTUBE_RETRY_FAILED_LOG_MSG.format(source_index=idx + 1, user_id=user_id))
                     except Exception as e:
+                        if _is_local_cookie_failure(e):
+                            logger.warning(f"Local file error during cookie retry for user {user_id}, not trying further sources: {e}")
+                            return None
                         logger.warning(LoggerMsg.COOKIES_YOUTUBE_RETRY_FAILED_ERROR_LOG_MSG.format(source_index=idx + 1, user_id=user_id, e=e))
                         # Проверяем, связана ли ошибка с куками
                         if is_youtube_cookie_error(str(e)):
@@ -2820,8 +3106,11 @@ def retry_download_with_different_cookies(user_id: int, url: str, download_func,
                         os.remove(cookie_file_path)
                         
             except Exception as e:
+                if _is_local_cookie_failure(e):
+                    # Keep a previously valid cookie file on failed atomic write.
+                    logger.warning(f"Local file error is not retryable, stopping cookie retry for user {user_id}: {e}")
+                    return None
                 logger.error(LoggerMsg.COOKIES_YOUTUBE_RETRY_PROCESSING_ERROR_LOG_MSG.format(source_index=idx + 1, user_id=user_id, e=e))
-                # Удаляем файл в случае ошибки
                 if os.path.exists(cookie_file_path):
                     os.remove(cookie_file_path)
                 continue
@@ -2985,8 +3274,7 @@ def try_download_with_cookie_fallback(user_id: int, url: str, download_func, *ar
                     ok, status, content, err = _download_content(cookie_source, timeout=30, user_id=user_id)
                     if ok and content and len(content) <= 100 * 1024:
                         cookie_file_path = user_cookie_path
-                        with open(cookie_file_path, "wb") as cf:
-                            cf.write(content)
+                        write_cookie_file(cookie_file_path, content)
                         logger.info(f"Downloaded {service_name} cookies for {url}")
                     else:
                         logger.warning(f"Failed to download {service_name} cookies: status={status}, error={err}")
@@ -2997,15 +3285,15 @@ def try_download_with_cookie_fallback(user_id: int, url: str, download_func, *ar
             elif attempt_type == 'global':
                 # Копируем глобальные куки
                 try:
-                    import shutil
                     cookie_file_path = user_cookie_path
-                    shutil.copy2(cookie_source, cookie_file_path)
+                    with open(cookie_source, 'rb') as source:
+                        write_cookie_file(cookie_file_path, source.read())
                     logger.info(f"Copied global cookies for {url}")
                 except Exception as e:
                     logger.error(f"Failed to copy global cookies: {e}")
                     continue
             
-            if cookie_file_path and os.path.exists(cookie_file_path):
+            if ensure_valid_cookie_file(cookie_file_path):
                 # Пробуем скачать с этими куки
                 try:
                     # Добавляем куки в опции
@@ -3133,7 +3421,7 @@ def get_cookie_cache_result(user_id: int, url: str, service: str = None) -> dict
             # Проверяем, не активна ли уже задача для этого пользователя
             if not cache_entry.get('active', False):
                 # Проверяем, существует ли файл куки
-                if cache_entry['cookie_path'] and os.path.exists(cache_entry['cookie_path']):
+                if ensure_valid_cookie_file(cache_entry['cookie_path']):
                     logger.info(f"Using cached cookie result for {cache_key}: {cache_entry['result']}")
                     return cache_entry
                 else:
@@ -3214,7 +3502,10 @@ def try_non_youtube_cookie_fallback(user_id: int, url: str, download_func, *args
         if isinstance(_arg, dict):
             _opts = _arg
             break
-    _original_cookiefile = _opts.get('cookiefile') if _opts else None
+    _thread = threading.current_thread()
+    _had_override = hasattr(_thread, 'cookiefile_override')
+    _previous_override = getattr(_thread, 'cookiefile_override', None)
+    _original_cookiefile = _opts.get('cookiefile') if _opts is not None else _previous_override
 
     def _apply_cookie(path):
         """Set the active cookiefile for the upcoming download_func call."""
@@ -3228,7 +3519,7 @@ def try_non_youtube_cookie_fallback(user_id: int, url: str, download_func, *args
         user_dir = os.path.join("users", str(user_id))
         user_cookie_path = os.path.join(user_dir, "cookie.txt")
 
-        if os.path.exists(user_cookie_path):
+        if ensure_valid_cookie_file(user_cookie_path):
             logger.info(f"Trying user cookies for non-YouTube URL: {url}")
             try:
                 _apply_cookie(user_cookie_path)
@@ -3239,6 +3530,21 @@ def try_non_youtube_cookie_fallback(user_id: int, url: str, download_func, *args
             except Exception as e:
                 logger.warning(f"User cookies failed for {url}: {e}")
 
+        # 1b. Live browser session of the dashboard (X / Instagram / TikTok / VK): only that service
+        browser_service = get_service_name_from_url(url)
+        if browser_service in _BROWSER_STEP_SERVICES:
+            with _live_browser_cookie_file(user_id, browser_service) as browser_cookie:
+                if browser_cookie:
+                    logger.info(f"Trying live browser cookies for {browser_service}: {url}")
+                    try:
+                        _apply_cookie(browser_cookie)
+                        result = download_func(*args)
+                        if result is not None:
+                            finish_cookie_task(task_id, True, browser_cookie)
+                            return result
+                    except Exception as e:
+                        logger.warning(f"Live browser cookies failed for {url}: {e}")
+
         # 2. Пробуем куки по ссылкам сервисов из конфига
         service_name = get_service_name_from_url(url)
         if service_name:
@@ -3247,11 +3553,10 @@ def try_non_youtube_cookie_fallback(user_id: int, url: str, download_func, *args
                 logger.info(f"Trying service cookies for {service_name}: {url}")
                 try:
                     ok, status, content, err = _download_content(service_cookie_url, timeout=30, user_id=user_id)
-                    if ok and content:
+                    if ok and content and validate_cookie_bytes(content)[0]:
                         # Сохраняем куки во временный файл
                         temp_cookie_path = os.path.join(user_dir, f"temp_{service_name}_cookie.txt")
-                        with open(temp_cookie_path, "wb") as f:
-                            f.write(content)
+                        write_cookie_file(temp_cookie_path, content)
 
                         try:
                             _apply_cookie(temp_cookie_path)
@@ -3270,7 +3575,7 @@ def try_non_youtube_cookie_fallback(user_id: int, url: str, download_func, *args
 
         # 3. Пробуем глобальные куки
         global_cookie_path = Config.COOKIE_FILE_PATH
-        if os.path.exists(global_cookie_path):
+        if ensure_valid_cookie_file(global_cookie_path):
             logger.info(f"Trying global cookies for non-YouTube URL: {url}")
             try:
                 _apply_cookie(global_cookie_path)
@@ -3281,16 +3586,18 @@ def try_non_youtube_cookie_fallback(user_id: int, url: str, download_func, *args
             except Exception as e:
                 logger.warning(f"Global cookies failed for {url}: {e}")
 
-        # 4. Пробуем без куки
-        logger.info(f"Trying without cookies for non-YouTube URL: {url}")
-        try:
-            _apply_cookie(None)
-            result = download_func(*args)
-            if result is not None:
-                finish_cookie_task(task_id, True, None)
-                return result
-        except Exception as e:
-            logger.warning(f"Download without cookies failed for {url}: {e}")
+        # #386: if the original attempt already used no cookies, this would
+        # be an identical duplicate request, not a new fallback strategy.
+        if _original_cookiefile is not None:
+            logger.info(f"Trying without cookies for non-YouTube URL: {url}")
+            try:
+                _apply_cookie(None)
+                result = download_func(*args)
+                if result is not None:
+                    finish_cookie_task(task_id, True, None)
+                    return result
+            except Exception as e:
+                logger.warning(f"Download without cookies failed for {url}: {e}")
 
         # Все попытки неудачны
         finish_cookie_task(task_id, False)
@@ -3304,11 +3611,11 @@ def try_non_youtube_cookie_fallback(user_id: int, url: str, download_func, *args
         # Restore original cookiefile to avoid side effects on the caller's opts
         if _opts is not None:
             _opts['cookiefile'] = _original_cookiefile
-        # Clear the thread-local override
-        try:
-            del threading.current_thread().cookiefile_override
-        except AttributeError:
-            pass
+        # Preserve an outer fallback's override, including explicit None.
+        if _had_override:
+            _thread.cookiefile_override = _previous_override
+        elif hasattr(_thread, 'cookiefile_override'):
+            del _thread.cookiefile_override
         _non_youtube_fallback_active.discard(fallback_key)
 
 def get_service_name_from_url(url: str) -> str | None:
@@ -3336,7 +3643,8 @@ def get_service_name_from_url(url: str) -> str | None:
         elif url_hostname in ('twitter.com', 'www.twitter.com', 'x.com', 'www.x.com') or \
              url_hostname.endswith('.twitter.com') or url_hostname.endswith('.x.com'):
             return 'twitter'
-        elif url_hostname in ('vk.com', 'www.vk.com', 'm.vk.com') or url_hostname.endswith('.vk.com'):
+        elif url_hostname in ('vk.com', 'www.vk.com', 'm.vk.com', 'vk.ru', 'vkvideo.ru', 'vkontakte.ru') or \
+             url_hostname.endswith(('.vk.com', '.vk.ru', '.vkvideo.ru', '.vkontakte.ru')):
             return 'vk'
         elif url_hostname in ('facebook.com', 'www.facebook.com', 'fb.com', 'www.fb.com') or \
              url_hostname.endswith('.facebook.com') or url_hostname.endswith('.fb.com'):

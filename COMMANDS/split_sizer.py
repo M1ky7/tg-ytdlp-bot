@@ -1,3 +1,4 @@
+from HELPERS.safe_messeger import safe_callback_answer
 from pyrogram import filters
 from CONFIG.config import Config
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -7,10 +8,16 @@ from HELPERS.app_instance import get_app
 from HELPERS.filesystem_hlp import create_directory
 from HELPERS.logger import send_to_logger, logger
 from HELPERS.safe_messeger import safe_send_message, safe_edit_message_text
-from HELPERS.decorators import background_handler
+from HELPERS.decorators import background_handler, light_only
 from HELPERS.limitter import humanbytes, is_user_in_channel
 from CONFIG.messages import safe_get_messages
 import re
+import math
+import tempfile
+
+MIN_SPLIT_SIZE = 100 * 1024 * 1024
+MAX_SPLIT_SIZE = 2 * 1024 * 1024 * 1024
+DEFAULT_SPLIT_SIZE = 1950 * 1024 * 1024
 
 def parse_size_argument(arg):
     """
@@ -34,6 +41,8 @@ def parse_size_argument(arg):
         return None
     
     number = float(match.group(1))
+    if not math.isfinite(number) or number > 2048:
+        return None
     unit = match.group(2)
     
     # Convert to bytes
@@ -48,18 +57,31 @@ def parse_size_argument(arg):
     min_size = 100 * 1024 * 1024  # 100MB
     max_size = 2 * 1024 * 1024 * 1024  # 2GB
     
-    if size_bytes and size_bytes < min_size:
+    if size_bytes < min_size:
         return None  # Too small
-    elif size_bytes and size_bytes > max_size:
+    elif size_bytes > max_size:
         return None  # Too large
     
     return size_bytes
+
+def _write_split_size(user_id, size):
+    """Replace settings atomically so concurrent downloads never read a partial value."""
+    user_dir = os.path.join("users", str(user_id))
+    create_directory(user_dir)
+    fd, temp_path = tempfile.mkstemp(prefix=".split-", suffix=".tmp", dir=user_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(str(size))
+        os.replace(temp_path, os.path.join(user_dir, "split.txt"))
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
 
 # Get app instance for decorators
 app = get_app()
 
 @app.on_message(filters.command("split") & filters.private)
-@background_handler(label="split_command")
+@background_handler(label="split_command", heavy_if=light_only)
 def split_command(app, message):
     user_id = message.chat.id
     is_admin = int(user_id) in Config.ADMIN
@@ -89,11 +111,7 @@ def split_command(app, message):
         size = parse_size_argument(arg)
         if size:
             # Apply size directly
-            user_dir = os.path.join("users", str(user_id))
-            create_directory(user_dir)
-            split_file = os.path.join(user_dir, "split.txt")
-            with open(split_file, "w", encoding="utf-8") as f:
-                f.write(str(size))
+            _write_split_size(user_id, size)
             
             safe_send_message(user_id, safe_get_messages(user_id).SPLIT_SIZE_SET_MSG.format(size=humanbytes(size)), message=message)
             send_to_logger(message, safe_get_messages(user_id).SPLIT_SIZE_SET_ARGUMENT_LOG_MSG.format(size=size))
@@ -151,7 +169,7 @@ def split_size_callback(app, callback_query):
                 except Exception:
                     pass
         try:
-            callback_query.answer(safe_get_messages(user_id).SPLIT_MENU_CLOSED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SPLIT_MENU_CLOSED_MSG)
         except Exception:
             pass
         send_to_logger(callback_query.message, safe_get_messages(user_id).SPLIT_SELECTION_CLOSED_LOG_MSG)
@@ -159,13 +177,13 @@ def split_size_callback(app, callback_query):
     try:
         size = int(data)
     except Exception:
-        callback_query.answer(safe_get_messages(user_id).SPLIT_INVALID_SIZE_CALLBACK_MSG)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).SPLIT_INVALID_SIZE_CALLBACK_MSG)
         return
-    user_dir = os.path.join("users", str(user_id))
-    create_directory(user_dir)
-    split_file = os.path.join(user_dir, "split.txt")
-    with open(split_file, "w", encoding="utf-8") as f:
-        f.write(str(size))
+    if not MIN_SPLIT_SIZE <= size <= MAX_SPLIT_SIZE:
+        safe_callback_answer(callback_query, safe_get_messages(user_id).SPLIT_INVALID_SIZE_CALLBACK_MSG)
+        return
+    _write_split_size(user_id, size)
+    safe_callback_answer(callback_query)
     safe_edit_message_text(callback_query.message.chat.id, callback_query.message.id, safe_get_messages(user_id).SPLIT_SIZE_SET_MSG.format(size=humanbytes(size)))
     send_to_logger(callback_query.message, safe_get_messages(user_id).SPLIT_SIZE_SET_CALLBACK_LOG_MSG.format(size=size))
 
@@ -177,8 +195,9 @@ def get_user_split_size(user_id):
         try:
             with open(split_file, "r", encoding="utf-8") as f:
                 size = int(f.read().strip())
-                return size
+                if MIN_SPLIT_SIZE <= size <= MAX_SPLIT_SIZE:
+                    return size
         except Exception:
             pass
-    return 1950 * 1024 * 1024  # default 1.95GB
+    return DEFAULT_SPLIT_SIZE  # default 1.95GB
 

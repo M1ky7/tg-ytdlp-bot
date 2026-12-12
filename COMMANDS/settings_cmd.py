@@ -1,4 +1,5 @@
 # ===================== /settings =====================
+from HELPERS.safe_messeger import safe_callback_answer
 from pyrogram import filters
 from CONFIG.config import Config
 from CONFIG.messages import safe_get_messages
@@ -10,7 +11,7 @@ from HELPERS.limitter import is_user_in_channel
 
 from HELPERS.app_instance import get_app
 from HELPERS.safe_messeger import fake_message, safe_send_message, safe_edit_message_text
-from HELPERS.decorators import background_handler
+from HELPERS.decorators import background_handler, light_only
 from pyrogram.errors import FloodWait
 import os
 # Lazy imports to avoid circular dependency - import url_distractor inside functions
@@ -47,7 +48,7 @@ def command2(app, message):
 app = get_app()
 
 @app.on_message(filters.command("settings") & filters.private)
-@background_handler(label="settings_command")
+@background_handler(label="settings_command", heavy_if=light_only)
 def settings_command(app, message):
     user_id = message.chat.id
     is_admin = int(user_id) in Config.ADMIN
@@ -108,7 +109,7 @@ def settings_menu_callback(app, callback_query: CallbackQuery):
         except Exception:
             callback_query.edit_message_reply_markup(reply_markup=None)
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_MENU_CLOSED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_MENU_CLOSED_MSG)
         except Exception:
             pass
         return
@@ -121,12 +122,12 @@ def settings_menu_callback(app, callback_query: CallbackQuery):
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
             return
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
         return
@@ -168,7 +169,7 @@ safe_get_messages(user_id).SETTINGS_CLEAN_TITLE_MSG,
                                parse_mode=enums.ParseMode.HTML)
 
         try:
-            callback_query.answer()
+            safe_callback_answer(callback_query)
         except Exception:
             pass
 
@@ -191,7 +192,7 @@ safe_get_messages(user_id).SETTINGS_COOKIES_TITLE_MSG,
                                parse_mode=enums.ParseMode.HTML)
 
         try:
-            callback_query.answer()
+            safe_callback_answer(callback_query)
         except Exception:
             pass
 
@@ -214,7 +215,7 @@ safe_get_messages(user_id).SETTINGS_MEDIA_TITLE_MSG,
                                parse_mode=enums.ParseMode.HTML)
 
         try:
-            callback_query.answer()
+            safe_callback_answer(callback_query)
         except Exception:
             pass
 
@@ -234,7 +235,7 @@ safe_get_messages(user_id).SETTINGS_LOGS_TITLE_MSG,
                                parse_mode=enums.ParseMode.HTML)
 
         try:
-            callback_query.answer()
+            safe_callback_answer(callback_query)
         except Exception:
             pass
 
@@ -255,7 +256,7 @@ safe_get_messages(user_id).SETTINGS_MORE_TITLE_MSG,
                                parse_mode=enums.ParseMode.HTML)
 
         try:
-            callback_query.answer()
+            safe_callback_answer(callback_query)
         except Exception:
             pass
 
@@ -285,7 +286,7 @@ safe_get_messages(user_id).SETTINGS_MORE_TITLE_MSG,
                                parse_mode=enums.ParseMode.HTML)
 
         try:
-            callback_query.answer()
+            safe_callback_answer(callback_query)
         except Exception:
             pass
 
@@ -332,7 +333,7 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
         except Exception:
             pass
         try:
-            callback_query.answer()
+            safe_callback_answer(callback_query)
         except Exception:
             pass
         return
@@ -343,12 +344,12 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
             return
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
         return
@@ -359,12 +360,12 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
             return
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
         return
@@ -375,12 +376,12 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
             return
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
         return
@@ -392,7 +393,7 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
                           parse_mode=enums.ParseMode.HTML, reply_markup=keyboard)
 
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_HINT_SENT_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_HINT_SENT_MSG)
         except Exception:
             pass
 
@@ -404,11 +405,11 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
         except FloodWait as e:
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_WAIT_ACTIVE_MSG, show_alert=False)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_WAIT_ACTIVE_MSG, show_alert=False)
             return
 
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
 
@@ -421,11 +422,11 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
         except FloodWait as e:
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_WAIT_ACTIVE_MSG, show_alert=False)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_WAIT_ACTIVE_MSG, show_alert=False)
             return
 
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
 
@@ -439,11 +440,11 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
         except FloodWait as e:
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_WAIT_ACTIVE_MSG, show_alert=False)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_WAIT_ACTIVE_MSG, show_alert=False)
             return
 
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
 
@@ -451,15 +452,20 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
 
     if data == "mediainfo":
         try:
-            mediainfo_command(app, fake_message("/mediainfo", user_id))
+            source = callback_query.message
+            mediainfo_command(app, fake_message(
+                "/mediainfo", user_id, original_chat_id=source.chat.id,
+                message_thread_id=getattr(source, "message_thread_id", None),
+                original_message=source,
+            ))
         except FloodWait as e:
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_WAIT_ACTIVE_MSG, show_alert=False)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_WAIT_ACTIVE_MSG, show_alert=False)
             return
 
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
 
@@ -470,9 +476,9 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
         except FloodWait as e:
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_WAIT_ACTIVE_MSG, show_alert=False)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_WAIT_ACTIVE_MSG, show_alert=False)
             return
-        callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         return
     if data == "audio":
         keyboard = InlineKeyboardMarkup([
@@ -486,7 +492,7 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
                           _callback_query=callback_query,
                           _fallback_notice=safe_get_messages(user_id).FLOOD_LIMIT_TRY_LATER_MSG)
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_HINT_SENT_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_HINT_SENT_MSG)
         except Exception:
             pass
 
@@ -497,11 +503,11 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
         except FloodWait as e:
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_WAIT_ACTIVE_MSG, show_alert=False)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_WAIT_ACTIVE_MSG, show_alert=False)
             return
 
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
         return
@@ -514,19 +520,19 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
             _write_flood_wait_file(user_id, e.value)
 
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
             return
         # If safe_send_message returned None due to FloodWait, notify via callback
         if res is None:
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
         else:
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
             except Exception:
                 pass
 
@@ -539,12 +545,12 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
             _write_flood_wait_file(user_id, e.value)
 
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
             return
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
 
@@ -557,12 +563,12 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
             _write_flood_wait_file(user_id, e.value)
 
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
             return
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
 
@@ -581,7 +587,7 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
             parse_mode=enums.ParseMode.HTML,
         )
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_HINT_SENT_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_HINT_SENT_MSG)
         except Exception:
             pass
         return
@@ -596,7 +602,7 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
                           _callback_query=callback_query,
                           _fallback_notice=safe_get_messages(user_id).FLOOD_LIMIT_TRY_LATER_MSG)
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_HINT_SENT_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_HINT_SENT_MSG)
         except Exception:
             pass
         return
@@ -607,12 +613,12 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
             return
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
         return
@@ -623,12 +629,12 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
             return
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
         return
@@ -666,7 +672,7 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
         )
         
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_SEARCH_HELPER_OPENED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_SEARCH_HELPER_OPENED_MSG)
         except Exception:
             pass
         return
@@ -677,12 +683,12 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
             return
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
         return
@@ -694,12 +700,12 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
             return
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
         return
@@ -711,17 +717,17 @@ def settings_cmd_callback(app, callback_query: CallbackQuery):
             from HELPERS.safe_messeger import _write_flood_wait_file
             _write_flood_wait_file(user_id, e.value)
             try:
-                callback_query.answer(safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_FLOOD_LIMIT_MSG, show_alert=False)
             except Exception:
                 pass
             return
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_COMMAND_EXECUTED_MSG)
         except Exception:
             pass
         return
     try:
-        callback_query.answer(safe_get_messages(user_id).SETTINGS_UNKNOWN_COMMAND_MSG, show_alert=True)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_UNKNOWN_COMMAND_MSG, show_alert=True)
     except Exception:
         pass
 
@@ -737,12 +743,12 @@ def hint_callback(app, callback_query: CallbackQuery):
         except Exception:
             callback_query.edit_message_reply_markup(reply_markup=None)
         try:
-            callback_query.answer(safe_get_messages(user_id).SETTINGS_HINT_CLOSED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SETTINGS_HINT_CLOSED_MSG)
         except Exception:
             pass
         return
     
     try:
-        callback_query.answer()
+        safe_callback_answer(callback_query)
     except Exception:
         pass

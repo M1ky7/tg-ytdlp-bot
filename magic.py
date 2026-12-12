@@ -16,6 +16,7 @@ try:
     from sdnotify import SystemdNotifier  # optional, used for watchdog
 except Exception:
     SystemdNotifier = None
+from HELPERS.safe_messeger import safe_callback_answer
 from datetime import datetime, timedelta
 import logging
 import os
@@ -26,7 +27,14 @@ import atexit
 import time
 import threading
 
+# mask user credentials (Bearer tokens, cookies, proxy passwords) in every log line
+from HELPERS import log_redact as _log_redact
+_log_redact.install()
+
 from pyrogram import Client, filters, idle
+# Telegram started sending channel#83259464, unknown to the installed Pyrogram (see HELPERS/tl_compat.py)
+from HELPERS import tl_compat as _tl_compat
+_tl_compat.install()
 from pyrogram import enums
 from pyrogram.types import (
     InlineKeyboardMarkup,
@@ -42,7 +50,7 @@ from CONFIG.limits import LimitsConfig
 from CONFIG.messages import Messages, safe_get_messages
 
 # HELPERS (только те, что не содержат обработчики)
-from HELPERS.app_instance import set_app
+from HELPERS.app_instance import set_app, mark_app_stopping
 from HELPERS.download_status import *
 from HELPERS.channel_guard import start_channel_guard, stop_channel_guard
 from HELPERS.filesystem_hlp import *
@@ -70,6 +78,14 @@ app = Client(**_client_kwargs)
 
 # Set global app instance BEFORE importing handlers
 set_app(app)
+# Every sync handler registered from here on returns to the dispatcher at once
+# and runs on a worker pool: Pyrogram's own handler threads only dispatch.
+from HELPERS.decorators import install_handler_offload
+install_handler_offload(app)
+# WARP_PER_TASK: external requests of each user task go through its own
+# WARP tunnel; Telegram and the rest of the bot stay on the direct connection.
+from HELPERS.warp_tunnel import install_hooks as _install_warp_hooks
+_install_warp_hooks()
 
 # Кэш для username бота (будет заполнен после старта)
 _bot_username_cache = None
@@ -308,34 +324,19 @@ def _vid_handler(app, message):
         parts = txt.split()
         url = ""
 
-        # /vid 1-10 https://... -> URL*1*10  (поддерживаем отрицательные числа)
-        if len(parts) >= 3 and re.match(r"^-?\d+-\d*$", parts[1]):
-            rng = parts[1]
-            url = " ".join(parts[2:])
-
-            if rng.startswith("-"):
-                match = re.match(r"^-(\d+)-(\d*)$", rng)
-                if match:
-                    first_num = f"-{match.group(1)}"
-                    second_num = f"-{match.group(2)}" if match.group(2) else None
-                    if url:
-                        url = f"{url}*{first_num}*{second_num}" if second_num else f"{url}*{first_num}*"
-                else:
-                    a, b = rng.split("-", 1)
-                    if b:
-                        b = f"-{b}"
-                    if url:
-                        url = f"{url}*{a}*{b}" if b else f"{url}*{a}*"
-            else:
-                a, b = rng.split("-", 1)
-                b = b if b else None
-                if url:
-                    url = f"{url}*{a}*{b}" if b is not None else f"{url}*{a}*"
-
+        # /vid 1-10 URL [#tags] -> URL*1*10 [#tags]  (also -3-7, 3- ; see command_args_to_range_text)
+        url = ""
+        args = parts[1:]
+        if args and args[0].startswith("@"):
+            args = args[1:]  # /vid @bot 1-10 URL
+        if len(args) >= 2:
+            from URL_PARSERS.playlist_utils import command_args_to_range_text
+            from HELPERS.limitter import range_limit_for_url
+            url = command_args_to_range_text(args, range_limit_for_url(args[1])[0]) or ""
             if url:
                 logger.info(f"🔍 [DEBUG] Преобразовано /vid команда: '{message.text}' -> '{url}'")
-        else:
-            url = parts[1] if len(parts) > 1 else ""
+        if not url:
+            url = " ".join(args)
 
         # Remove @bot mention if present in command (/vid @bot url)
         if url.startswith("@"):
@@ -370,7 +371,7 @@ def vid_help_callback(app, callback_query):
             except Exception:
                 pass
         try:
-            callback_query.answer(_messages.MAGIC_HELP_CLOSED_MSG)
+            safe_callback_answer(callback_query, _messages.MAGIC_HELP_CLOSED_MSG)
         except Exception:
             pass
         return
@@ -382,8 +383,8 @@ def vid_help_callback(app, callback_query):
 starting_point = []
 
 # Run the automatic loading of the Firebase cache (only if Firebase is enabled)
-use_firebase = getattr(Config, 'USE_FIREBASE', True)
-if use_firebase:
+from DATABASE.db_mode import is_firebase as _is_firebase
+if _is_firebase():
     start_auto_cache_reloader()
 else:
     print("ℹ️ Автоматическая перезагрузка кэша отключена (локальный режим)")
@@ -417,13 +418,53 @@ def cleanup_on_exit():
 # Register cleanup function
 atexit.register(cleanup_on_exit)
 
+
+_CLIENT_STOP_TIMEOUT = 15
+
+
+def _stop_client_bounded(client, timeout=_CLIENT_STOP_TIMEOUT):
+    """app.stop() with a time limit.
+
+    Pyrogram's terminate() saves the session first and then the dispatcher
+    awaits every running handler, i.e. downloads/uploads that take minutes, so
+    a restart during work still ended in SIGKILL after TimeoutStopSec (#489).
+    """
+    import asyncio
+    stop = getattr(type(client).stop, '__wrapped__', None)
+    if stop is None:
+        client.stop()
+        return
+    try:
+        client.loop.run_until_complete(asyncio.wait_for(stop(client), timeout))
+    except asyncio.TimeoutError:
+        logger.warning(f"Pyrogram client did not stop within {timeout}s (handlers still running), exiting anyway")
+    except Exception as e:
+        logger.warning(f"Error while stopping Pyrogram client: {type(e).__name__}: {e}")
+
+
+def _exit_now(code=0):
+    """Terminate without waiting for worker threads.
+
+    Interpreter shutdown joins every non-daemon thread (upload pool, running
+    yt-dlp/ffmpeg jobs) *before* atexit handlers run, so a restart during work
+    hung past TimeoutStopSec and systemd sent SIGKILL with no cleanup at all.
+    Cleanup is done explicitly by the caller; JSON state is written atomically.
+    """
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(code)
+
 # Register signal handlers for graceful shutdown
 def signal_handler(sig, frame):
     """Handle shutdown signals gracefully"""
     _messages = safe_get_messages(None)
     print(_messages.MAGIC_SIGNAL_RECEIVED_MSG.format(signal=sig))
+    mark_app_stopping()
     cleanup_on_exit()
-    sys.exit(0)
+    _exit_now(0)
 
 signal.signal(signal.SIGINT, signal_handler)
 signal.signal(signal.SIGTERM, signal_handler)
@@ -431,9 +472,21 @@ signal.signal(signal.SIGTERM, signal_handler)
 if __name__ == "__main__":
     app.start()
     start_channel_guard(app)
+    # Periodic purge of stale users/*/downloads/* dirs, never touching
+    # directories of active downloads (issues #460, #385)
+    from HELPERS.downloads_janitor import start_downloads_janitor
+    start_downloads_janitor()
     idle()
+    # From here on worker threads that still send messages/uploads get
+    # "Client has not been started yet": flag the shutdown so they can fail
+    # fast and log it as expected instead of as a runtime error (issue #326).
+    logger.info("Shutdown requested: stopping Pyrogram client")
+    mark_app_stopping()
     try:
-        app.loop.run_until_complete(stop_channel_guard())
+        import asyncio
+        app.loop.run_until_complete(asyncio.wait_for(stop_channel_guard(), 10))
     except Exception:
         pass
-    app.stop()
+    _stop_client_bounded(app)
+    cleanup_on_exit()
+    _exit_now(0)

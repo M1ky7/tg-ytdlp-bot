@@ -1,3 +1,4 @@
+from HELPERS.atomic_io import atomic_write_json
 # --- Callback Processor ---
 import os
 import hashlib
@@ -9,17 +10,11 @@ from pyrogram.errors import FloodWait
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyParameters, WebAppInfo
 import requests
 
-def safe_callback_answer(callback_query, text, show_alert=False):
-    """Safely answer callback query, handling QueryIdInvalid errors"""
-    try:
-        callback_query.answer(text, show_alert=show_alert)
-    except Exception:
-        pass  # Query ID might be invalid after long operation
-
 from HELPERS.app_instance import get_app
 from HELPERS.decorators import get_main_reply_keyboard, background_handler
+from HELPERS import daily_quota
 from HELPERS.logger import send_to_logger, logger, send_error_to_user, log_error_to_channel
-from HELPERS.safe_messeger import safe_send_message, safe_delete_messages, safe_edit_message_text
+from HELPERS.safe_messeger import safe_send_message, safe_delete_messages, safe_edit_message_text, safe_callback_answer
 from CONFIG.logger_msg import LoggerMsg
 from HELPERS.filesystem_hlp import create_directory
 from HELPERS.qualifier import get_quality_by_min_side, get_real_height_for_quality
@@ -42,9 +37,74 @@ from COMMANDS.nsfw_cmd import should_apply_spoiler
 from COMMANDS.dubs_cmd import get_user_dubs_language
 
 from DATABASE.cache_db import (
-    get_cached_qualities, get_cached_playlist_count, get_cached_playlist_videos, 
-    get_cached_playlist_qualities, save_to_video_cache, get_cached_message_ids
+    get_cached_qualities, get_cached_playlist_count, get_cached_playlist_videos, get_cached_playlist_message_ids,
+    get_cached_playlist_qualities, save_to_video_cache, get_cached_message_ids, remove_playlist_cache_entries,
+    dub_cache_key, qualities_for_audio,
 )
+
+
+def _cache_audio_lang(user_id):
+    """Audio track the next best/<N>p download of this user will use, as
+    askq_callback_logic builds it (menu filter + /dubs preference); None = default audio."""
+    if user_id is None:
+        return None
+    try:
+        import copy
+        fstate = copy.deepcopy(get_filters(user_id))
+        try:
+            from COMMANDS.dubs_cmd import apply_dubs_preference
+            fstate = apply_dubs_preference(user_id, fstate)
+        except Exception:
+            pass
+        lang = fstate.get("audio_lang")
+        return lang if lang and str(lang).upper() not in ("ALL", "OFF") else None
+    except Exception:
+        return None
+
+
+def _user_cache_key(user_id, quality_key):
+    """Cache key of quality_key for this user's selected audio track (DUBS)."""
+    return dub_cache_key(quality_key, _cache_audio_lang(user_id))
+
+
+def _user_cached_qualities(url, user_id):
+    return qualities_for_audio(get_cached_qualities(url), _cache_audio_lang(user_id))
+
+
+def _user_cached_playlist_qualities(playlist_url, user_id):
+    return qualities_for_audio(get_cached_playlist_qualities(playlist_url), _cache_audio_lang(user_id))
+
+
+def _recover_command_range_text(text):
+    """Rebuild the normalized 'URL*start*end' form from a stored command message.
+
+    The /vid and /audio handlers rewrite message.text to 'URL*N*M' only on their
+    in-memory copy; the copy Telegram sends back inside reply_to_message of a
+    later callback still has the raw '/vid -10-3 URL' form, which
+    is_playlist_with_range()/extract_url_range_tags() do not understand, so the
+    (reverse) range never reached the downloader from the quality menu.
+    Same normalization as magic.py (_vid_handler) and audio_command_handler.
+    """
+    try:
+        parts = (text or '').split()
+        if not parts or not parts[0].lower().startswith(('/vid', '/audio')):
+            return text
+        args = parts[1:]
+        if args and args[0].startswith('@'):
+            args = args[1:]  # /vid @bot -10-3 URL
+        if len(args) < 2:
+            return text
+        from URL_PARSERS.playlist_utils import command_args_to_range_text
+        from HELPERS.limitter import range_limit_for_url
+        converted = command_args_to_range_text(args, range_limit_for_url(args[1])[0])
+        if converted:
+            return converted
+    except Exception:
+        pass
+    return text
+
+
+from HELPERS.cache_repost import repost_playlist_items, repost_single
 
 from DOWN_AND_UP.yt_dlp_hook import get_video_formats
 from COMMANDS.format_cmd import set_session_mkv_override
@@ -52,12 +112,13 @@ from DOWN_AND_UP.down_and_audio import down_and_audio
 from DOWN_AND_UP.down_and_up import down_and_up
 
 from URL_PARSERS.playlist_utils import is_playlist_with_range
+from URL_PARSERS.playlist_utils import range_count, range_indices, playlist_indices_for_range
 from URL_PARSERS.tags import generate_final_tags, extract_url_range_tags
 from URL_PARSERS.youtube import is_youtube_url, download_thumbnail, youtube_to_piped_url
 from URL_PARSERS.tiktok import is_tiktok_url
 from URL_PARSERS.normalizer import get_clean_playlist_url
 from URL_PARSERS.embedder import transform_to_embed_url, is_instagram_url, is_twitter_url, is_reddit_url
-from URL_PARSERS.thumbnail_downloader import download_thumbnail as download_universal_thumbnail
+from URL_PARSERS.thumbnail_downloader import download_thumbnail as download_universal_thumbnail, download_thumbnail_from_info
 
 # Import function to get user args
 def get_user_args(user_id: int):
@@ -417,44 +478,158 @@ def _extract_fail_key(user_id, url):
         return (user_id, url)
 
 
-def _check_extract_cooldown(user_id, url):
-    """Return remaining cooldown seconds if (user_id, url) failed at least
-    EXTRACT_FAIL_THRESHOLD times recently, else 0."""
+# Per-(user, URL) download-failure counter (issues #476, #479). Format
+# extraction can succeed while every download attempt fails (e.g. ffmpeg
+# exit code 1 on one myket.ir URL resent 9 times): a successful extraction
+# clears _RECENT_EXTRACT_FAILS, so terminal download failures are tracked
+# separately and are NOT reset by the next successful extraction. Download
+# code reports them via record_download_fail(); the Always Ask menu consults
+# both counters before re-running extraction.
+_RECENT_DOWNLOAD_FAILS = {}         # {(user_id, norm_url): (fail_ts, fail_count)}
+DOWNLOAD_FAIL_COOLDOWN_SEC = 600    # downloads are slow: wider window than extraction
+
+
+def _fail_cooldown_remaining(store, key, window_sec):
     import time
-    key = _extract_fail_key(user_id, url)
-    entry = _RECENT_EXTRACT_FAILS.get(key)
+    entry = store.get(key)
     if not entry:
         return 0
     fail_ts, fail_count = entry
-    remaining = EXTRACT_FAIL_COOLDOWN_SEC - (time.time() - fail_ts)
+    remaining = window_sec - (time.time() - fail_ts)
     if remaining <= 0:
-        _RECENT_EXTRACT_FAILS.pop(key, None)
+        store.pop(key, None)
         return 0
     if fail_count >= EXTRACT_FAIL_THRESHOLD:
         return int(remaining)
     return 0
 
 
+def _bump_fail_counter(store, key, window_sec):
+    import time
+    now = time.time()
+    entry = store.get(key)
+    if entry and now - entry[0] < window_sec:
+        store[key] = (now, entry[1] + 1)
+    else:
+        store[key] = (now, 1)
+
+
+def _check_extract_cooldown(user_id, url):
+    """Return remaining cooldown seconds if (user_id, url) failed extraction
+    or download at least EXTRACT_FAIL_THRESHOLD times recently, else 0."""
+    key = _extract_fail_key(user_id, url)
+    return max(
+        _fail_cooldown_remaining(_RECENT_EXTRACT_FAILS, key, EXTRACT_FAIL_COOLDOWN_SEC),
+        _fail_cooldown_remaining(_RECENT_DOWNLOAD_FAILS, key, DOWNLOAD_FAIL_COOLDOWN_SEC),
+    )
+
+
 def _record_extract_fail(user_id, url):
     """Record an extraction failure for (user_id, url), incrementing the
     consecutive-failure counter. Counter resets on success or when the
     previous failure is older than the cooldown window."""
-    key = _extract_fail_key(user_id, url)
-    import time
-    now = time.time()
-    entry = _RECENT_EXTRACT_FAILS.get(key)
-    if entry:
-        _prev_ts, prev_count = entry
-        if now - _prev_ts < EXTRACT_FAIL_COOLDOWN_SEC:
-            _RECENT_EXTRACT_FAILS[key] = (now, prev_count + 1)
-            return
-    _RECENT_EXTRACT_FAILS[key] = (now, 1)
+    _bump_fail_counter(_RECENT_EXTRACT_FAILS, _extract_fail_key(user_id, url), EXTRACT_FAIL_COOLDOWN_SEC)
+
+
+def record_download_fail(user_id, url):
+    """Record a terminal download failure for (user_id, url) (issue #476).
+
+    Call once per user request after the whole format/proxy/cookie cascade
+    has failed — not per internal attempt."""
+    _bump_fail_counter(_RECENT_DOWNLOAD_FAILS, _extract_fail_key(user_id, url), DOWNLOAD_FAIL_COOLDOWN_SEC)
+
+
+def clear_download_fail(user_id, url):
+    """Clear the download-failure counter for (user_id, url) after a successful upload."""
+    _RECENT_DOWNLOAD_FAILS.pop(_extract_fail_key(user_id, url), None)
 
 
 def _clear_extract_fail(user_id, url):
     """Clear the extraction-failure cache for (user_id, url) on success."""
     key = _extract_fail_key(user_id, url)
     _RECENT_EXTRACT_FAILS.pop(key, None)
+
+
+# classify_yt_dlp_error() category -> localized Always Ask message key.
+# Several aliases are accepted for the HTTP-4xx / cookie-required categories
+# so the menu keeps working whichever name CONFIG/errors.py settles on.
+_ASK_ERROR_CATEGORY_MESSAGES = {
+    'MEMBERS_ONLY': 'ALWAYS_ASK_MEMBERS_ONLY_MSG',              # issue #352
+    'LIVE_ENDED': 'ALWAYS_ASK_LIVE_ENDED_MSG',                  # issue #354
+    'PREMIERE_PENDING': 'ALWAYS_ASK_PREMIERE_PENDING_MSG',      # issue #387
+    'GEO_RESTRICTED': 'ALWAYS_ASK_GEO_RESTRICTED_MSG',          # issue #359
+    'AGE_RESTRICTED': 'ALWAYS_ASK_AGE_RESTRICTED_MSG',          # issue #360
+    'HTTP_500': 'ALWAYS_ASK_HTTP_500_MSG',                      # issue #356
+    'SIGN_IN_REQUIRED': 'ALWAYS_ASK_SIGN_IN_REQUIRED_MSG',      # issue #440
+    'YT_RATE_LIMITED': 'ALWAYS_ASK_YT_RATE_LIMITED_MSG',        # issue #446
+    'EXTRACTOR_ERROR': 'ALWAYS_ASK_EXTRACTOR_ERROR_MSG',        # issues #328, #484
+    'EMPTY_DOWNLOAD': 'ALWAYS_ASK_EMPTY_DOWNLOAD_MSG',          # issue #403
+    'VIDEO_UNAVAILABLE': 'ALWAYS_ASK_VIDEO_UNAVAILABLE_MSG',    # issues #373, #479
+    'AUTH_REQUIRED': 'ALWAYS_ASK_COOKIES_REQUIRED_MSG',         # issue #386
+    'COOKIES_REQUIRED': 'ALWAYS_ASK_COOKIES_REQUIRED_MSG',
+    'CLIENT_HTTP_ERROR': 'ALWAYS_ASK_SITE_REJECTED_REQUEST_MSG',  # issue #477
+    'HTTP_CLIENT_ERROR': 'ALWAYS_ASK_SITE_REJECTED_REQUEST_MSG',
+    'HTTP_4XX': 'ALWAYS_ASK_SITE_REJECTED_REQUEST_MSG',
+    'FORMAT_UNAVAILABLE': 'ALWAYS_ASK_FORMAT_UNAVAILABLE_MSG',  # log audit 2026-11-25
+}
+
+# Categories where sending cookies cannot change the outcome: skip the
+# /cookie hint so the user is not sent on a pointless detour.
+_ASK_ERROR_NO_COOKIE_HINT = frozenset({
+    'LIVE_ENDED', 'PREMIERE_PENDING', 'HTTP_500', 'YT_RATE_LIMITED', 'EMPTY_DOWNLOAD',
+    'CLIENT_HTTP_ERROR', 'HTTP_CLIENT_ERROR', 'HTTP_4XX',
+})
+
+# HTTP 401/403 from a generic extractor: the site refuses the request; a
+# cookie may help, so these are reported as "site rejected" + cookie hint.
+_HTTP_AUTH_4XX_RE = re.compile(r'http error 40[13]\b')
+
+
+def _classify_ask_error(error_text, url=None):
+    """Return a semantic category for a yt-dlp/gallery-dl error, or None.
+
+    Primary source is CONFIG.errors.classify_yt_dlp_error(); the shared
+    retryability classifier (HELPERS.ytdlp_errors) fills the gaps for
+    cookie-required, HTTP 4xx and generic permanent-unavailable errors
+    (issues #386, #477, #479, #486)."""
+    if not error_text:
+        return None
+    from CONFIG.errors import classify_yt_dlp_error
+    category = classify_yt_dlp_error(error_text, url)
+    if category:
+        return category
+    from HELPERS import ytdlp_errors
+    retry_cat = ytdlp_errors.classify_retryability(error_text)
+    if retry_cat == ytdlp_errors.AUTH_REQUIRED:
+        return 'AUTH_REQUIRED'
+    if retry_cat == ytdlp_errors.CLIENT_HTTP_ERROR:
+        return 'CLIENT_HTTP_ERROR'
+    if retry_cat == ytdlp_errors.FORMAT_UNAVAILABLE:
+        # yt-dlp SABR/format-check failure on YouTube live/shorts URLs and
+        # expired formats: deterministic for this attempt, cookie advice is
+        # wrong. The download path already shows the localized
+        # FORMAT_NOT_AVAILABLE advice (log audit 2026-11-25: 12 raw-error
+        # user cases in 24h).
+        return 'FORMAT_UNAVAILABLE'
+    if retry_cat == ytdlp_errors.PERMANENT:
+        return 'VIDEO_UNAVAILABLE'
+    low = error_text.lower()
+    if _HTTP_AUTH_4XX_RE.search(low):
+        return 'HTTP_4XX_AUTH'
+    # gallery-dl reports deleted/hidden tweets as "[twitter][error] 'Unavailable'" (issue #486)
+    if "'unavailable'" in low:
+        return 'VIDEO_UNAVAILABLE'
+    return None
+
+
+def _ask_error_message(user_id, category):
+    """Localized user-facing text for a category from _classify_ask_error(), or None."""
+    if category == 'HTTP_4XX_AUTH':
+        return safe_get_messages(user_id).ALWAYS_ASK_SITE_REJECTED_REQUEST_MSG
+    key = _ASK_ERROR_CATEGORY_MESSAGES.get(category)
+    if not key:
+        return None
+    return getattr(safe_get_messages(user_id), key)
 
 def get_filters(user_id):
     f = _ASK_FILTERS.get(str(user_id))
@@ -662,8 +837,7 @@ def save_subs_langs_cache(user_id: int, url: str, normal_langs, auto_langs) -> N
             "normal": list(normal_langs or []),
             "auto": list(auto_langs or []),
         }
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
+        atomic_write_json(path, data, ensure_ascii=False)
     except Exception:
         pass
 
@@ -686,7 +860,17 @@ def delete_subs_langs_cache(user_id: int, url: str) -> None:
     except Exception:
         pass
 
+def _is_error_info(info):
+    """True for the {'error': ...} dicts get_video_formats() returns on failure."""
+    return isinstance(info, dict) and bool(info.get('error')) and not info.get('formats') and not info.get('entries')
+
+
 def save_ask_info(user_id, url, info, download_dir=None):
+    # Never cache a failure dict: it would be served as "video info" on the
+    # next open of the menu and render a broken, format-less menu.
+    if _is_error_info(info):
+        logger.debug(f"Not caching extraction error for {url}: {info.get('error')}")
+        return
     try:
         # Use stored download directory if not provided
         if download_dir is None:
@@ -705,8 +889,7 @@ def save_ask_info(user_id, url, info, download_dir=None):
                 "formats": info.get("formats", []),
                 "duration": info.get("duration")
             }
-            with open(download_ask_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            atomic_write_json(download_ask_file, data, ensure_ascii=False, indent=2)
             logger.info(f"Created ask_formats.json in download directory: {download_ask_file}")
         else:
             # Fallback to user root directory if download directory not available
@@ -721,8 +904,7 @@ def save_ask_info(user_id, url, info, download_dir=None):
                 "formats": info.get("formats", []),
                 "duration": info.get("duration")
             }
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            atomic_write_json(path, data, ensure_ascii=False, indent=2)
             logger.info(f"Created ask_formats.json in user directory: {path}")
     except Exception as e:
         logger.warning(f"Failed to save ask_formats.json: {e}")
@@ -795,8 +977,7 @@ def save_trim_state(user_id, url, video_duration, original_message_id=None, orig
             "original_chat_id": original_chat_id,  # Save original chat ID
             "timestamp": datetime.now().isoformat()
         }
-        with open(trim_state_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        atomic_write_json(trim_state_file, data, ensure_ascii=False, indent=2)
         logger.info(f"Saved trim state for user {user_id}, URL: {url}, duration: {video_duration}, message_id: {original_message_id}")
         
         # Also save to in-memory state for quick access
@@ -839,8 +1020,7 @@ def clear_trim_state(user_id, url):
                 data = json.load(f)
             if url in data:
                 del data[url]
-                with open(trim_state_file, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
+                atomic_write_json(trim_state_file, data, ensure_ascii=False, indent=2)
             logger.info(f"Cleared trim state for user {user_id}, URL: {url}")
         # Also clear in-memory state if it matches
         if user_id in trim_input_states and trim_input_states[user_id].get("url") == url:
@@ -876,8 +1056,7 @@ def clear_trim_sections_for_url(user_id, url):
                     cleared = True
             
             if cleared:
-                with open(trim_sections_file, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
+                atomic_write_json(trim_sections_file, data, ensure_ascii=False, indent=2)
                 logger.info(f"Cleared trim sections for user {user_id}, URL: {url}, normalized URLs: {set(normalized_urls)}")
     except Exception as e:
         logger.error(f"Failed to clear trim sections: {e}")
@@ -1411,8 +1590,7 @@ def save_trim_sections(user_id, url, download_sections):
         for normalized_url in set(normalized_urls):
             data[normalized_url] = download_sections
         
-        with open(trim_sections_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        atomic_write_json(trim_sections_file, data, ensure_ascii=False, indent=2)
         logger.info(f"Saved trim sections for user {user_id}, URL: {url}, normalized URLs: {set(normalized_urls)}, sections: {download_sections}")
     except Exception as e:
         logger.error(f"Failed to save trim sections: {e}")
@@ -1458,8 +1636,7 @@ def load_trim_sections(user_id, url, clear_after_use=False):
                     for normalized_url in set(normalized_urls):
                         if normalized_url in data:
                             del data[normalized_url]
-                    with open(trim_sections_file, "w", encoding="utf-8") as f:
-                        json.dump(data, f, ensure_ascii=False, indent=2)
+                    atomic_write_json(trim_sections_file, data, ensure_ascii=False, indent=2)
                 return sections
     except Exception as e:
         logger.error(f"Failed to load trim sections: {e}")
@@ -1475,7 +1652,8 @@ def load_ask_info(user_id, url):
                 with open(download_cache_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 logger.info(f"Using ask_formats.json from download directory: {download_cache_file}")
-                return data.get(url)
+                cached = data.get(url)
+                return None if _is_error_info(cached) else cached
         
         # Fallback to user root directory
         path = _ask_cache_path(user_id)
@@ -1483,7 +1661,9 @@ def load_ask_info(user_id, url):
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             logger.info(f"Using ask_formats.json from user directory: {path}")
-            return data.get(url)
+            cached = data.get(url)
+            # Error dicts cached by older versions must not mask a fresh extraction
+            return None if _is_error_info(cached) else cached
     except Exception as e:
         logger.warning(f"Failed to load ask_formats.json: {e}")
         return None
@@ -1510,6 +1690,8 @@ def _dub_flag(lang_code: str) -> str:
         return '🌐'
 
 @app.on_callback_query(filters.regex(r"^askf\|"))
+# heavy (download/network): own pool, never the dispatcher threads
+@background_handler(label="ask_filter_callback")
 def ask_filter_callback(app, callback_query):
     messages = safe_get_messages(callback_query.from_user.id)
     from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -1527,7 +1709,7 @@ def ask_filter_callback(app, callback_query):
                 
             original_message = callback_query.message.reply_to_message
             if not original_message:
-                callback_query.answer(safe_get_messages(user_id).ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
                 return
             url_text = original_message.text or (original_message.caption or "")
             import re as _re
@@ -1567,7 +1749,7 @@ def ask_filter_callback(app, callback_query):
             
             original_message = callback_query.message.reply_to_message
             if not original_message:
-                callback_query.answer(safe_get_messages(user_id).ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
                 return
             url_text = original_message.text or (original_message.caption or "")
             import re as _re
@@ -1587,7 +1769,7 @@ def ask_filter_callback(app, callback_query):
                 callback_query.edit_message_reply_markup(reply_markup=kb)
             except Exception:
                 pass
-            callback_query.answer(safe_get_messages(user_id).PAGE_NUMBER_MSG.format(page=page + 1))
+            safe_callback_answer(callback_query, safe_get_messages(user_id).PAGE_NUMBER_MSG.format(page=page + 1))
             return
         if kind == "subs" and value in ("back", "close"):
             if value == "back":
@@ -1604,7 +1786,7 @@ def ask_filter_callback(app, callback_query):
                 safe_delete_messages(chat_id=callback_query.message.chat.id, message_ids=[callback_query.message.id])
             except Exception:
                 app.edit_message_reply_markup(chat_id=callback_query.message.chat.id, message_id=callback_query.message.id, reply_markup=None)
-            callback_query.answer(safe_get_messages(user_id).SUBTITLE_MENU_CLOSED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SUBTITLE_MENU_CLOSED_MSG)
             return
         if kind == "subs_lang":
             fstate = get_filters(user_id)
@@ -1700,9 +1882,9 @@ def ask_filter_callback(app, callback_query):
                             pass
                 try:
                     if value == "ALL_DUBS":
-                        callback_query.answer("✅ All dubs subtitles selected")
+                        safe_callback_answer(callback_query, "✅ All dubs subtitles selected")
                     else:
-                        callback_query.answer("Language toggled")
+                        safe_callback_answer(callback_query, "Language toggled")
                 except Exception:
                     pass
             else:
@@ -1726,7 +1908,7 @@ def ask_filter_callback(app, callback_query):
                     # Close subs keyboard and rebuild Always Ask menu with selected lang in summary
                     ask_quality_menu(app, original_message, url, [], playlist_start_index=1, cb=callback_query)
                 try:
-                    callback_query.answer(safe_get_messages(user_id).SUBTITLE_LANGUAGE_SET_MSG.format(value=value))
+                    safe_callback_answer(callback_query, safe_get_messages(user_id).SUBTITLE_LANGUAGE_SET_MSG.format(value=value))
                 except Exception:
                     pass
             return
@@ -1734,7 +1916,7 @@ def ask_filter_callback(app, callback_query):
         if kind == "dubs" and value == "open":
             original_message = callback_query.message.reply_to_message
             if not original_message:
-                callback_query.answer(safe_get_messages(user_id).ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
                 return
             url_text = original_message.text or (original_message.caption or "")
             import re as _re
@@ -1743,7 +1925,7 @@ def ask_filter_callback(app, callback_query):
             fstate = get_filters(user_id)
             langs = fstate.get("available_dubs", [])
             if not langs or len(langs) <= 1:
-                callback_query.answer(safe_get_messages(user_id).NO_ALTERNATIVE_AUDIO_LANGUAGES_MSG, show_alert=True)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).NO_ALTERNATIVE_AUDIO_LANGUAGES_MSG, show_alert=True)
                 return
             # Check if MKV format is selected
             sel_ext = fstate.get("ext", "mp4")
@@ -1816,7 +1998,7 @@ def ask_filter_callback(app, callback_query):
             except Exception:
                 pass
             try:
-                callback_query.answer(safe_get_messages(user_id).CHOOSE_AUDIO_LANGUAGE_MSG)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).CHOOSE_AUDIO_LANGUAGE_MSG)
             except Exception:
                 pass
             return
@@ -1899,11 +2081,11 @@ def ask_filter_callback(app, callback_query):
                             pass
                 try:
                     if value == "ALL":
-                        callback_query.answer("✅ All audio tracks selected" if fstate.get("audio_all_dubs", False) else "All audio tracks deselected")
+                        safe_callback_answer(callback_query, "✅ All audio tracks selected" if fstate.get("audio_all_dubs", False) else "All audio tracks deselected")
                     elif value == "OFF":
-                        callback_query.answer("All audio tracks deselected")
+                        safe_callback_answer(callback_query, "All audio tracks deselected")
                     else:
-                        callback_query.answer("Language toggled")
+                        safe_callback_answer(callback_query, "Language toggled")
                 except Exception:
                     pass
             else:
@@ -1920,7 +2102,7 @@ def ask_filter_callback(app, callback_query):
                     url = m.group(0) if m else url_text
                     ask_quality_menu(app, original_message, url, [], playlist_start_index=1, cb=callback_query)
                 try:
-                    callback_query.answer(safe_get_messages(user_id).AUDIO_SET_MSG.format(value=value))
+                    safe_callback_answer(callback_query, safe_get_messages(user_id).AUDIO_SET_MSG.format(value=value))
                 except Exception:
                     pass
             return
@@ -1933,7 +2115,7 @@ def ask_filter_callback(app, callback_query):
                 url = m.group(0) if m else url_text
                 ask_quality_menu(app, original_message, url, [], playlist_start_index=1, cb=callback_query)
             try:
-                callback_query.answer(safe_get_messages(user_id).FILTERS_UPDATED_MSG)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).FILTERS_UPDATED_MSG)
             except Exception:
                 pass
             return
@@ -1967,12 +2149,12 @@ def ask_filter_callback(app, callback_query):
             ask_quality_menu(app, original_message, url, [], playlist_start_index=1, cb=callback_query)
             # After starting download from menu, we will remove temp subs cache in down_and_up_with_format
             try:
-                callback_query.answer(safe_get_messages(user_id).FILTERS_UPDATED_MSG)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).FILTERS_UPDATED_MSG)
             except Exception:
                 pass
             return
         try:
-            callback_query.answer(safe_get_messages(user_id).FILTERS_UPDATED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).FILTERS_UPDATED_MSG)
         except Exception:
             pass
 
@@ -2220,7 +2402,7 @@ def build_filter_rows(user_id, url=None, is_private_chat=False, download_dir=Non
         is_cached_mp3 = False
         if url and not send_as_file:
             try:
-                cq = get_cached_qualities(url)
+                cq = _user_cached_qualities(url, user_id)
                 is_cached_mp3 = ('mp3' in cq)
             except Exception:
                 is_cached_mp3 = False
@@ -2336,7 +2518,7 @@ def build_filter_rows(user_id, url=None, is_private_chat=False, download_dir=Non
     is_cached_mp3 = False
     if url and not send_as_file:
         try:
-            cq = get_cached_qualities(url)
+            cq = _user_cached_qualities(url, user_id)
             is_cached_mp3 = ('mp3' in cq)
         except Exception:
             is_cached_mp3 = False
@@ -2388,8 +2570,75 @@ def build_filter_rows(user_id, url=None, is_private_chat=False, download_dir=Non
     
     return rows, action_buttons
 
+# Menu navigation answers at once; everything else may download.
+_ASKQ_LIGHT_KEYS = {"close", "other_back", "manual_back", "other_qualities"}
+# Clicks that deliver no video/audio (daily quota is not checked for them)
+_ASKQ_NO_DOWNLOAD_KEYS = _ASKQ_LIGHT_KEYS | {"link", "list", "trim", "caption", "subs_only", "quick_embed", "image"}
+# Typical video bitrate per height in Mbit/s (video + audio), for queue ordering only.
+_ASKQ_MBPS = ((144, 0.15), (240, 0.3), (360, 0.6), (480, 1.0), (720, 2.0), (1080, 4.0),
+              (1440, 9.0), (2160, 18.0), (4320, 40.0))
+
+
+def _askq_key(callback_query):
+    key = (getattr(callback_query, "data", "") or "").split("|", 1)[-1]
+    return key[len("manual_"):] if key.startswith("manual_") else key
+
+
+def _askq_height(key, info):
+    k = key.lower()
+    if k in ("best", "bestvideo"):
+        heights = [f.get("height") or 0 for f in (info or {}).get("formats") or []]
+        return max(heights) if heights and max(heights) else 1080
+    m = re.search(r"(\d{3,4})p", k)
+    if m:
+        return int(m.group(1))
+    return {"8k": 4320, "4k": 2160, "2k": 1440}.get(k)
+
+
+def askq_cost_mb(callback_query):
+    """Estimated size of a quality click, so short/low-quality jobs start first.
+
+    Cached qualities cost ~nothing (a repost); otherwise the size reported for the
+    matching format, else duration x typical bitrate of the chosen height."""
+    key = _askq_key(callback_query)
+    if not key or key in _ASKQ_LIGHT_KEYS or key.startswith("other_page_"):
+        return 0.0
+    original = getattr(getattr(callback_query, "message", None), "reply_to_message", None)
+    text = (getattr(original, "text", None) or getattr(original, "caption", None) or "") if original else ""
+    m = re.search(r'https?://[^\s\*#]+', text)
+    if not m:
+        return None
+    url = m.group(0)
+    try:
+        if get_cached_message_ids(url, _user_cache_key(getattr(getattr(callback_query, "from_user", None), "id", None), key)):
+            return 1.0
+    except Exception:
+        pass
+    user_id = getattr(getattr(callback_query, "from_user", None), "id", None)
+    info = load_ask_info(user_id, url) if user_id else None
+    duration = float((info or {}).get("duration") or 0)
+    if key in ("mp3", "audio", "subs_only"):
+        return max(1.0, duration * 0.16 / 8) if duration else 5.0
+    height = _askq_height(key, info)
+    if not height:
+        return None
+    sizes = [f.get("filesize") or f.get("filesize_approx") for f in (info or {}).get("formats") or []
+             if f.get("height") == height and (f.get("filesize") or f.get("filesize_approx"))]
+    if sizes:
+        return max(sizes) / 1048576 + (duration * 0.13 / 8 if duration else 0)
+    mbps = next((rate for h, rate in _ASKQ_MBPS if height <= h), _ASKQ_MBPS[-1][1])
+    return (duration or 600) * mbps / 8
+
+
+def _askq_needs_worker(callback_query):
+    key = _askq_key(callback_query)
+    return not (key in _ASKQ_LIGHT_KEYS or key.startswith("other_page_"))
+
+
 @app.on_callback_query(filters.regex(r"^askq\|"))
 # @reply_with_keyboard
+# heavy (download/network): own pool, never the dispatcher threads; lighter jobs first
+@background_handler(label="askq_callback", heavy_if=_askq_needs_worker, cost_mb=askq_cost_mb)
 def askq_callback(app, callback_query):
     messages = safe_get_messages(callback_query.from_user.id)
     from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -2404,7 +2653,16 @@ def askq_callback(app, callback_query):
     found_type = None
     
     logger.info(f"Processing callback data: '{data}' for user {user_id}")
-    
+
+    # Daily quota (cache reposts included): a fresh "come back in N h M min" on every attempt
+    if data not in _ASKQ_NO_DOWNLOAD_KEYS and not data.startswith("other_page_") and not get_link_mode(user_id):
+        if daily_quota.deny_if_exhausted(callback_query.message, daily_quota.VIDEO):
+            try:
+                safe_callback_answer(callback_query, "⏳")
+            except Exception:
+                pass
+            return
+
     # Get processing message from cache (created in ask_quality_menu)
     proc_msg = get_user_proc_msg(user_id)
     if data == "close":
@@ -2440,7 +2698,7 @@ def askq_callback(app, callback_query):
             safe_delete_messages(chat_id=callback_query.message.chat.id, message_ids=[callback_query.message.id])
         except Exception:
             app.edit_message_reply_markup(chat_id=callback_query.message.chat.id, message_id=callback_query.message.id, reply_markup=None)
-        callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_MENU_CLOSED_MSG)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_MENU_CLOSED_MSG)
         return
         
     # Handle LINK button - get direct link with BV+BA/BEST format
@@ -2448,7 +2706,7 @@ def askq_callback(app, callback_query):
         # Get original URL from the reply message
         original_message = callback_query.message.reply_to_message
         if not original_message:
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
             return
             
         url_text = original_message.text or (original_message.caption or "")
@@ -2457,7 +2715,7 @@ def askq_callback(app, callback_query):
         url = m.group(0) if m else url_text
         
         try:
-            callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_GETTING_DIRECT_LINK_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_GETTING_DIRECT_LINK_MSG)
         except Exception:
             pass
         
@@ -2550,7 +2808,7 @@ def askq_callback(app, callback_query):
         # Get original URL from the reply message
         original_message = callback_query.message.reply_to_message
         if not original_message:
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
             return
             
         url_text = original_message.text or (original_message.caption or "")
@@ -2559,7 +2817,7 @@ def askq_callback(app, callback_query):
         url = m.group(0) if m else url_text
         
         try:
-            callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_GETTING_CAPTION_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_GETTING_CAPTION_MSG)
         except Exception:
             pass
         
@@ -2655,7 +2913,7 @@ def askq_callback(app, callback_query):
         # Get original URL from the reply message
         original_message = callback_query.message.reply_to_message
         if not original_message:
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
             return
             
         url_text = original_message.text or (original_message.caption or "")
@@ -2664,35 +2922,20 @@ def askq_callback(app, callback_query):
         url = m.group(0) if m else url_text
         
         try:
-            callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_GETTING_FORMATS_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_GETTING_FORMATS_MSG)
         except Exception:
             pass
         
         # Import list function
-        from COMMANDS.list_cmd import run_ytdlp_list
+        from COMMANDS.list_cmd import run_ytdlp_list, _list_format_ids, _list_caption
         
         # Run yt-dlp list command
-        success, output = run_ytdlp_list(url, user_id)
+        success, output, formats = run_ytdlp_list(url, user_id, include_formats=True)
         
         if success:
-            # Check if any format contains "audio only" and "video only" and extract format IDs
-            audio_only_formats = []
-            video_only_formats = []
-            lines = output.split('\n')
-            for line in lines:
-                if 'audio only' in line.lower() or 'audio_only' in line.lower():
-                    # Extract format ID from the line (usually at the beginning)
-                    parts = line.strip().split()
-                    if parts and parts[0].isdigit():
-                        format_id = parts[0]
-                        audio_only_formats.append(format_id)
-                elif 'video only' in line.lower() or 'video_only' in line.lower():
-                    # Extract format ID from the line (usually at the beginning)
-                    parts = line.strip().split()
-                    if parts and parts[0].isdigit():
-                        format_id = parts[0]
-                        video_only_formats.append(format_id)
-            
+            audio_only_formats, video_only_formats = _list_format_ids(formats)
+            chat_id = callback_query.message.chat.id
+
             # Create temporary file with output
             import tempfile
             with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False, encoding='utf-8') as temp_file:
@@ -2706,6 +2949,8 @@ def askq_callback(app, callback_query):
                 temp_file.write(f"{safe_get_messages(user_id).ALWAYS_ASK_FORMAT_ID401_MSG}\n")
                 temp_file.write(f"{safe_get_messages(user_id).ALWAYS_ASK_FORMAT_ID_140_AUDIO_MSG}\n")
                 
+                if video_only_formats:
+                    temp_file.write("\nVideo-only format IDs: " + ', '.join(video_only_formats) + "\n")
                 # Add special note for audio-only formats
                 if audio_only_formats:
                     temp_file.write(f"\n{safe_get_messages(user_id).ALWAYS_ASK_AUDIO_ONLY_FORMATS_DETECTED_MSG}: {', '.join(audio_only_formats)}\n")
@@ -2715,30 +2960,10 @@ def askq_callback(app, callback_query):
             
             try:
                 # Send the file
-                # Build caption with audio-only format info
-                caption = f"{safe_get_messages(user_id).ALWAYS_ASK_AVAILABLE_FORMATS_FOR_MSG}:\n<code>{url}</code>\n\n"
-                caption += f"{safe_get_messages(user_id).ALWAYS_ASK_HOW_TO_SET_FORMAT_MSG}\n"
-                caption += f"{safe_get_messages(user_id).ALWAYS_ASK_FORMAT_ID_134_MSG}\n"
-                caption += f"{safe_get_messages(user_id).ALWAYS_ASK_FORMAT_720P_MSG}\n"
-                caption += f"{safe_get_messages(user_id).ALWAYS_ASK_FORMAT_BEST_MSG}\n"
-                caption += f"{safe_get_messages(user_id).ALWAYS_ASK_FORMAT_ASK_MSG}\n\n"
-                
-                # Add video-only formats info first
-                if video_only_formats:
-                    video_formats_text = ', '.join([f'<code>{fmt}</code>' for fmt in video_only_formats])
-                    caption += f"\n{safe_get_messages(user_id).LIST_VIDEO_ONLY_FORMATS_MSG.format(formats=video_formats_text)}\n"
-                
-                # Add special note for audio-only formats with monospace formatting
-                if audio_only_formats:
-                    audio_formats_text = ', '.join([f'<code>{fmt}</code>' for fmt in audio_only_formats])
-                    caption += f"{safe_get_messages(user_id).ALWAYS_ASK_AUDIO_ONLY_FORMATS_MSG}: {audio_formats_text}\n"
-                    caption += f"{safe_get_messages(user_id).ALWAYS_ASK_FORMAT_ID_140_AUDIO_CAPTION_MSG}\n"
-                    caption += f"{safe_get_messages(user_id).ALWAYS_ASK_THESE_WILL_BE_MP3_MSG}\n\n"
-                
-                caption += f"{safe_get_messages(user_id).ALWAYS_ASK_USE_FORMAT_ID_MSG}"
-                
+                caption = _list_caption(url, safe_get_messages(user_id).ALWAYS_ASK_USE_FORMAT_ID_MSG)
+
                 app.send_document(
-                    user_id,
+                    chat_id,
                     document=temp_file_path,
                     file_name=f"formats_{user_id}.txt",
                     caption=caption,
@@ -2749,11 +2974,17 @@ def askq_callback(app, callback_query):
                     
             except Exception as e:
                 logger.error(f"{LoggerMsg.ALWAYS_ASK_ERROR_SENDING_FORMATS_FILE_LOG_MSG}: {e}")
-                app.send_message(
-                    user_id,
-                    safe_get_messages(user_id).AA_ERROR_SENDING_FORMATS_MSG.format(error=str(e)),
-                    reply_parameters=ReplyParameters(message_id=original_message.id)
-                )
+                from html import escape as _escape
+                from HELPERS.logger import sanitize_error_message as _sanitize_error
+                if "USER_IS_BLOCKED" in str(e):
+                    # Nothing more can be delivered to this user; do not raise from the error branch.
+                    logger.warning(f"Formats list not delivered: user {user_id} has blocked the bot")
+                else:
+                    app.send_message(
+                        chat_id,
+                        safe_get_messages(user_id).AA_ERROR_SENDING_FORMATS_MSG.format(error=_escape(_sanitize_error(str(e)))),
+                        reply_parameters=ReplyParameters(message_id=original_message.id)
+                    )
             finally:
                 # Clean up temporary file
                 try:
@@ -2772,7 +3003,7 @@ def askq_callback(app, callback_query):
             else:
                 failed_text = f"❌ Failed to get formats:\n<code>{sanitized_output}</code>"
             app.send_message(
-                user_id,
+                callback_query.message.chat.id,
                 failed_text,
                 reply_parameters=ReplyParameters(message_id=original_message.id)
             )
@@ -2788,7 +3019,7 @@ def askq_callback(app, callback_query):
     if data == "image":
         original_message = callback_query.message.reply_to_message
         if not original_message:
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
             return
         # ЖЕСТКО: Получаем полный текст сообщения
         url_text = original_message.text or (original_message.caption or "")
@@ -2813,7 +3044,7 @@ def askq_callback(app, callback_query):
             end_range = 1
             logger.info(f"{LoggerMsg.ALWAYS_ASK_FALLBACK_DEBUG_NO_RANGE_FOUND_LOG_MSG}: {url}")
         try:
-            callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_STARTING_GALLERY_DL_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_STARTING_GALLERY_DL_MSG)
         except Exception:
             pass
         try:
@@ -2866,18 +3097,18 @@ def askq_callback(app, callback_query):
         # Get original URL from the reply message
         original_message = callback_query.message.reply_to_message
         if not original_message:
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
             return
             
         url = original_message.text
         if not url:
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_URL_NOT_FOUND_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_URL_NOT_FOUND_MSG, show_alert=True)
             return
             
         # Transform URL
         embed_url = transform_to_embed_url(url)
         if embed_url == url:
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_URL_NOT_EMBEDDABLE_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_URL_NOT_EMBEDDABLE_MSG, show_alert=True)
             return
             
         # Send transformed URL
@@ -2908,13 +3139,13 @@ def askq_callback(app, callback_query):
         if kind in ("codec", "ext"):
             # Handle empty callback (fixed format)
             if value == "empty":
-                callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_FORMAT_FIXED_VIA_ARGS_MSG, show_alert=True)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_FORMAT_FIXED_VIA_ARGS_MSG, show_alert=True)
                 return
                 
             # Get original message and URL
             original_message = callback_query.message.reply_to_message
             if not original_message:
-                callback_query.answer(safe_get_messages(user_id).ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
                 return
             url = original_message.text or (original_message.caption or "")
             # try to extract url
@@ -2929,24 +3160,24 @@ def askq_callback(app, callback_query):
             if kind == "codec":
                 if value not in available_formats["codecs"] and available_formats["codecs"]:
                     # Codec is not available, show warning
-                    callback_query.answer(safe_get_messages(user_id).AA_ERROR_CODEC_NOT_AVAILABLE_MSG.format(codec=value.upper()), show_alert=True)
+                    safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_CODEC_NOT_AVAILABLE_MSG.format(codec=value.upper()), show_alert=True)
                     return
             elif kind == "ext":
                 if value not in available_formats["formats"] and available_formats["formats"]:
                     # Format is not available, show warning
-                    callback_query.answer(safe_get_messages(user_id).AA_ERROR_FORMAT_NOT_AVAILABLE_MSG.format(format=value.upper()), show_alert=True)
+                    safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_FORMAT_NOT_AVAILABLE_MSG.format(format=value.upper()), show_alert=True)
                     return
             
             # Set filter and reopen menu
             set_filter(callback_query.from_user.id, kind, value)
-            callback_query.answer(safe_get_messages(user_id).FILTERS_UPDATED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).FILTERS_UPDATED_MSG)
             ask_quality_menu(app, original_message, url, [], playlist_start_index=1, cb=callback_query)
             return
         if kind == "dubs" and value == "open":
             # Build and show dubs selection menu with flags
             original_message = callback_query.message.reply_to_message
             if not original_message:
-                callback_query.answer(safe_get_messages(user_id).ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
                 return
             url_text = original_message.text or (original_message.caption or "")
             import re as _re
@@ -2989,7 +3220,7 @@ def askq_callback(app, callback_query):
                 callback_query.edit_message_reply_markup(reply_markup=kb)
             except Exception:
                 pass
-            callback_query.answer(safe_get_messages(user_id).AA_CHOOSE_AUDIO_LANGUAGE_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_CHOOSE_AUDIO_LANGUAGE_MSG)
             return
         # LINK MENU HANDLER REMOVED - now using direct link approach
         if kind == "subs_page":
@@ -3002,7 +3233,7 @@ def askq_callback(app, callback_query):
             
             original_message = callback_query.message.reply_to_message
             if not original_message:
-                callback_query.answer(safe_get_messages(user_id).ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+                safe_callback_answer(callback_query, safe_get_messages(user_id).ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
                 return
             url_text = original_message.text or (original_message.caption or "")
             import re as _re
@@ -3019,7 +3250,7 @@ def askq_callback(app, callback_query):
                 callback_query.edit_message_reply_markup(reply_markup=kb)
             except Exception:
                 pass
-            callback_query.answer(safe_get_messages(user_id).PAGE_NUMBER_MSG.format(page=page + 1))
+            safe_callback_answer(callback_query, safe_get_messages(user_id).PAGE_NUMBER_MSG.format(page=page + 1))
             return
         if kind == "subs" and value == "back":
             # Go back to main Always Ask menu
@@ -3037,7 +3268,7 @@ def askq_callback(app, callback_query):
                 safe_delete_messages(chat_id=callback_query.message.chat.id, message_ids=[callback_query.message.id])
             except Exception:
                 app.edit_message_reply_markup(chat_id=callback_query.message.chat.id, message_id=callback_query.message.id, reply_markup=None)
-            callback_query.answer(safe_get_messages(user_id).SUBTITLE_MENU_CLOSED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).SUBTITLE_MENU_CLOSED_MSG)
             return
         # OLD LINK TOGGLE HANDLER REMOVED - now using submenu approach
         # subs_lang handler is now at the top of the function (line 688) to handle MKV multiple selection
@@ -3053,7 +3284,7 @@ def askq_callback(app, callback_query):
             return
         if kind == "audio_lang":
             set_filter(callback_query.from_user.id, kind, value)
-            callback_query.answer(safe_get_messages(user_id).AUDIO_SET_MSG.format(value=value))
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AUDIO_SET_MSG.format(value=value))
             # Return to main menu with updated summary
             original_message = callback_query.message.reply_to_message
             if original_message:
@@ -3181,7 +3412,7 @@ def askq_callback(app, callback_query):
         # Extract URL and tags to regenerate the original menu
         original_message = callback_query.message.reply_to_message
         if not original_message:
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
             safe_delete_messages(chat_id=callback_query.message.chat.id, message_ids=[callback_query.message.id])
             return
         
@@ -3206,7 +3437,7 @@ def askq_callback(app, callback_query):
             safe_delete_messages(chat_id=callback_query.message.chat.id, message_ids=[callback_query.message.id])
             ask_quality_menu(app, original_message, url, tags)
         else:
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_URL_NOT_FOUND_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_URL_NOT_FOUND_MSG, show_alert=True)
             safe_delete_messages(chat_id=callback_query.message.chat.id, message_ids=[callback_query.message.id])
         return
     
@@ -3219,25 +3450,19 @@ def askq_callback(app, callback_query):
         format_id = get_original_data_from_callback("askq|other_id", callback_query.data)
         logger.info(f"Retrieved format_id from callback: '{format_id}' for hash '{format_id_hash}'")
         
-        # If format_id is still a hash, try to get it from the cache
-        if format_id == format_id_hash:
-            logger.warning(f"Format ID is still a hash, trying to get from cache")
-            # Try to get format_id from the cached formats
-            try:
-                user_id = callback_query.from_user.id
-                user_dir = os.path.join("users", str(user_id))
-                cache_file = os.path.join(user_dir, "formats_cache_75170fc2.json")
-                if os.path.exists(cache_file):
-                    import json
-                    with open(cache_file, 'r') as f:
-                        formats = json.load(f)
-                    # Find format by hash or try to use the hash as format_id
-                    format_id = format_id_hash
-                    logger.info(f"Using hash as format_id: {format_id}")
-                else:
-                    logger.error(f"Cache file not found: {cache_file}")
-            except Exception as e:
-                logger.error(f"Error reading cache file: {e}")
+        # Short format IDs (e.g. "137", "hls-1080p") are carried in the
+        # callback data verbatim, so format_id == format_id_hash is the normal
+        # case. The old code treated it as a lookup failure and read a
+        # hard-coded "formats_cache_75170fc2.json" that never exists, logging
+        # "Cache file not found" at ERROR on every Other-menu pick (issue #481).
+        # Only a 16-hex hash from create_safe_callback_data() whose in-memory
+        # mapping is gone (bot restarted after the menu was shown) is a real
+        # miss: ask the user to resend the link instead of downloading a
+        # non-existent format.
+        if format_id == format_id_hash and re.fullmatch(r'[0-9a-f]{16}', format_id or ''):
+            logger.warning(f"Other-menu format hash {format_id} has no mapping (menu created before restart) for user {user_id}")
+            safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_MENU_EXPIRED_MSG, show_alert=True)
+            return
         
         # Delete the menu message immediately to prevent multiple menus
         try:
@@ -3246,13 +3471,13 @@ def askq_callback(app, callback_query):
         except Exception as e:
             logger.warning(f"Failed to delete Other menu message: {e}")
         
-        callback_query.answer(f"{safe_get_messages(user_id).ALWAYS_ASK_DOWNLOADING_FORMAT_MSG} {format_id}...")
+        safe_callback_answer(callback_query, f"{safe_get_messages(user_id).ALWAYS_ASK_DOWNLOADING_FORMAT_MSG} {format_id}...")
         logger.info(f"Starting download process for format_id: {format_id}")
         
         original_message = callback_query.message.reply_to_message
         if not original_message:
             logger.error("Original message not found")
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
             return
         
         url = None
@@ -3269,7 +3494,7 @@ def askq_callback(app, callback_query):
         logger.info(f"Extracted URL: {url}")
         if not url:
             logger.error("URL not found in message")
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_URL_NOT_FOUND_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_URL_NOT_FOUND_MSG, show_alert=True)
             return
         
         # Extract tags from the user's source message
@@ -3282,23 +3507,36 @@ def askq_callback(app, callback_query):
         logger.info(f"Using format_override: {format_override}")
         
         # Handle playlists
+        original_text = _recover_command_range_text(original_message.text or original_message.caption or "")
         if is_playlist_with_range(original_text):
             logger.info("Detected playlist, using down_and_up")
             _, video_start_with, video_end_with, playlist_name, _, _, tag_error = extract_url_range_tags(original_text)
-            # Правильное вычисление video_count для отрицательных индексов
-            if video_start_with < 0 and video_end_with < 0:
-                video_count = abs(video_end_with) - abs(video_start_with) + 1
-            elif video_start_with > video_end_with:
-                video_count = abs(video_start_with - video_end_with) + 1
-            else:
-                video_count = video_end_with - video_start_with + 1
+            video_count = range_count(video_start_with, video_end_with)
+            # A pinned audio-only format (askq|other_id|140 etc.) must take the audio
+            # path on a playlist too: the video path discards .m4a as unsupported
+            # (issue #579). Same decision the single-video branch already makes.
+            if _pinned_playlist_format_is_audio(user_id, url, format_id):
+                logger.info("Detected playlist + pinned audio-only format, using down_and_audio")
+                delete_processing_message(app, user_id, proc_msg)
+                download_sections = load_trim_sections(user_id, url, clear_after_use=False)
+                down_and_audio(app, original_message, url, tags_text, quality_key=format_id, playlist_name=playlist_name, video_count=video_count, video_start_with=video_start_with, format_override=format_id, cookies_already_checked=True, cached_video_info=None, download_sections=download_sections)
+                logger.info("Download process initiated successfully")
+                return
+            # see the generic quality branch: the downloader re-parses message.text
+            try:
+                if original_message.text is not None:
+                    original_message.text = original_text
+                else:
+                    original_message.caption = original_text
+            except Exception:
+                pass
             # Delete processing message before starting download
-            delete_processing_message(app, user_id, None)
+            delete_processing_message(app, user_id, proc_msg)
             down_and_up(app, original_message, url, playlist_name, video_count, video_start_with, tags_text, force_no_title=False, format_override=format_override, quality_key=format_id, cookies_already_checked=True, cached_video_info=None, clear_subs_cache_on_start=False)
         else:
             logger.info("Single video, using down_and_up_with_format")
             # Delete processing message before starting download
-            delete_processing_message(app, user_id, None)
+            delete_processing_message(app, user_id, proc_msg)
             # Load trim sections if available
             download_sections = load_trim_sections(user_id, url, clear_after_use=False)
             down_and_up_with_format(app, original_message, url, format_override, tags_text, quality_key=format_id, proc_msg=None, download_sections=download_sections)
@@ -3308,11 +3546,11 @@ def askq_callback(app, callback_query):
     # Handle manual quality selection
     if data.startswith("manual_"):
         quality = data.replace("manual_", "")
-        callback_query.answer(f"{safe_get_messages(user_id).ALWAYS_ASK_DOWNLOADING_QUALITY_MSG} {quality}...")
+        safe_callback_answer(callback_query, f"{safe_get_messages(user_id).ALWAYS_ASK_DOWNLOADING_QUALITY_MSG} {quality}...")
         
         original_message = callback_query.message.reply_to_message
         if not original_message:
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_ORIGINAL_NOT_FOUND_MSG, show_alert=True)
             safe_delete_messages(chat_id=callback_query.message.chat.id, message_ids=[callback_query.message.id])
             return
         
@@ -3328,7 +3566,7 @@ def askq_callback(app, callback_query):
                 url = url_match.group(0)
         
         if not url:
-            callback_query.answer(safe_get_messages(user_id).AA_ERROR_URL_NOT_FOUND_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).AA_ERROR_URL_NOT_FOUND_MSG, show_alert=True)
             safe_delete_messages(chat_id=callback_query.message.chat.id, message_ids=[callback_query.message.id])
             return
         
@@ -3376,16 +3614,18 @@ def askq_callback(app, callback_query):
                 format_override = "bv*[vcodec*=avc1]+ba[acodec*=mp4a]/bv*[vcodec*=avc1]+ba/bv+ba/best"
         
         # Handle playlists
-        original_text = original_message.text or original_message.caption or ""
+        original_text = _recover_command_range_text(original_message.text or original_message.caption or "")
         if is_playlist_with_range(original_text):
             _, video_start_with, video_end_with, playlist_name, _, _, tag_error = extract_url_range_tags(original_text)
-            # Правильное вычисление video_count для отрицательных индексов
-            if video_start_with < 0 and video_end_with < 0:
-                video_count = abs(video_end_with) - abs(video_start_with) + 1
-            elif video_start_with > video_end_with:
-                video_count = abs(video_start_with - video_end_with) + 1
-            else:
-                video_count = video_end_with - video_start_with + 1
+            video_count = range_count(video_start_with, video_end_with)
+            # see the generic quality branch: the downloader re-parses message.text
+            try:
+                if original_message.text is not None:
+                    original_message.text = original_text
+                else:
+                    original_message.caption = original_text
+            except Exception:
+                pass
             # Delete processing message before starting download
             delete_processing_message(app, user_id, proc_msg)
             down_and_up(app, original_message, url, playlist_name, video_count, video_start_with, tags_text, force_no_title=False, format_override=format_override, quality_key=quality, cookies_already_checked=True, cached_video_info=None, clear_subs_cache_on_start=False)
@@ -3399,7 +3639,7 @@ def askq_callback(app, callback_query):
 
     original_message = callback_query.message.reply_to_message
     if not original_message:
-        callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_ERROR_ORIGINAL_MESSAGE_NOT_FOUND_DETAILED_MSG, show_alert=True)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_ERROR_ORIGINAL_MESSAGE_NOT_FOUND_DETAILED_MSG, show_alert=True)
         safe_delete_messages(chat_id=callback_query.message.chat.id, message_ids=[callback_query.message.id])
         return
 
@@ -3414,76 +3654,39 @@ def askq_callback(app, callback_query):
         if url_match:
             url = url_match.group(0)
     if not url:
-        callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_ERROR_ORIGINAL_URL_NOT_FOUND_MSG, show_alert=True)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_ERROR_ORIGINAL_URL_NOT_FOUND_MSG, show_alert=True)
         safe_delete_messages(chat_id=callback_query.message.chat.id, message_ids=[callback_query.message.id])
         return
 
     # We extract tags from the initial message of the user
     original_text = original_message.text or original_message.caption or ""
+    # A command message ('/vid -10-3 URL') stored by Telegram does not carry the
+    # normalized 'URL*N*M' form (the handler rewrote only its in-memory copy), so
+    # the playlist-range branch below never fired for /vid and /audio commands.
+    original_text = _recover_command_range_text(original_text)
     _, _, _, _, tags, tags_text, _ = extract_url_range_tags(original_text)
 
     safe_delete_messages(chat_id=callback_query.message.chat.id, message_ids=[callback_query.message.id])
 
-    original_text = original_message.text or original_message.caption or ""
+    original_text = _recover_command_range_text(original_message.text or original_message.caption or "")
     if is_playlist_with_range(original_text):
         logger.info(f"{LoggerMsg.ALWAYS_ASK_PLAYLIST_WITH_RANGE_DETECTED_LOG_MSG}: {url}")
         _, video_start_with, video_end_with, playlist_name, _, _, tag_error = extract_url_range_tags(original_text)
-        # Правильное вычисление video_count для отрицательных индексов
-        if video_start_with < 0 and video_end_with < 0:
-            video_count = abs(video_end_with) - abs(video_start_with) + 1
-        elif video_start_with > video_end_with:
-            video_count = abs(video_start_with - video_end_with) + 1
-        else:
-            video_count = video_end_with - video_start_with + 1
-        
-        # Формируем список индексов с учетом отрицательных индексов
-        # Для отрицательных индексов нужно будет преобразовать их в положительные после получения общего количества видео
-        has_negative_indices = video_start_with < 0 or video_end_with < 0
-        if has_negative_indices:
-            # Для отрицательных индексов сначала создаем список с отрицательными значениями
-            if abs(video_start_with) < abs(video_end_with):
-                # -1 до -7: создаем список [-1, -2, -3, -4, -5, -6, -7]
-                requested_indices = list(range(video_start_with, video_end_with - 1, -1))
+        video_count = range_count(video_start_with, video_end_with)
+        # The downloader re-parses message.text for the range end and direction;
+        # make it see the normalized 'URL*N*M' form, not the raw command text
+        # (same rewrite the /vid and /audio handlers do on their own copies).
+        try:
+            if original_message.text is not None:
+                original_message.text = original_text
             else:
-                # -7 до -1: создаем список [-7, -6, -5, -4, -3, -2, -1]
-                requested_indices = list(range(video_start_with, video_end_with + 1, 1))
-        elif video_start_with > video_end_with:
-            # Для обратного порядка: от start до end включительно в обратном порядке
-            requested_indices = list(range(video_start_with, video_end_with - 1, -1))
-        else:
-            # Для прямого порядка: от start до end включительно
-            requested_indices = list(range(video_start_with, video_start_with + video_count))
+                original_message.caption = original_text
+        except Exception:
+            pass
         
-        # Если есть отрицательные индексы, нужно получить общее количество видео и преобразовать их
-        if has_negative_indices:
-            try:
-                from DOWN_AND_UP.yt_dlp_hook import get_video_formats
-                logger.info(f"Getting total playlist count for negative indices conversion (always_ask)...")
-                temp_info = get_video_formats(url, user_id, 1, True, False, 1)
-                if temp_info and isinstance(temp_info, dict):
-                    if "entries" in temp_info:
-                        total_playlist_count = len(temp_info["entries"])
-                    elif "_playlist_entries" in temp_info:
-                        total_playlist_count = len(temp_info["_playlist_entries"])
-                    else:
-                        total_playlist_count = None
-                    
-                    if total_playlist_count:
-                        logger.info(f"Total playlist count (always_ask): {total_playlist_count}")
-                        # Преобразуем отрицательные индексы в положительные
-                        converted_indices = []
-                        for neg_idx in requested_indices:
-                            if neg_idx < 0:
-                                pos_idx = total_playlist_count + neg_idx + 1
-                                converted_indices.append(pos_idx)
-                            else:
-                                converted_indices.append(neg_idx)
-                        # Сортируем в обратном порядке для скачивания от последнего к первому
-                        converted_indices.sort(reverse=True)
-                        requested_indices = converted_indices
-                        logger.info(f"Converted negative indices to positive (always_ask): {converted_indices}")
-            except Exception as e:
-                logger.warning(f"Failed to get total playlist count for negative indices (always_ask): {e}, using original indices")
+        # user's order; from-the-end indices resolved once (cached lookup, shared with the download)
+        requested_indices = (playlist_indices_for_range(video_start_with, video_end_with, url, user_id, True, False)
+            or range_indices(video_start_with, video_end_with))
         
         # Check if Always Ask mode is enabled - if yes, skip cache completely
         # Also check if send_as_file is enabled - if so, skip cache completely
@@ -3492,14 +3695,14 @@ def askq_callback(app, callback_query):
         
         if not is_subs_always_ask(user_id) and not send_as_file:
             # Check cache for selected quality
-            cached_videos = get_cached_playlist_videos(get_clean_playlist_url(url), data, requested_indices)
+            cached_videos = get_cached_playlist_message_ids(get_clean_playlist_url(url), _user_cache_key(user_id, data), requested_indices)
             uncached_indices = [i for i in requested_indices if i not in cached_videos]
             used_quality_key = data
             
             # If there is no cache for the selected quality, try fallback to best
             if not cached_videos and data != "best":
                 logger.info(f"{LoggerMsg.ALWAYS_ASK_NO_CACHE_FOR_QUALITY_KEY_LOG_MSG}={data}, trying fallback to best")
-                best_cached = get_cached_playlist_videos(get_clean_playlist_url(url), "best", requested_indices)
+                best_cached = get_cached_playlist_message_ids(get_clean_playlist_url(url), _user_cache_key(user_id, "best"), requested_indices)
                 if best_cached:
                     cached_videos = best_cached
                     used_quality_key = "best"
@@ -3512,100 +3715,47 @@ def askq_callback(app, callback_query):
             used_quality_key = data
         
         if cached_videos:
+            from HELPERS.porn import is_porn
+            if is_porn(url, "", "", None):
+                # NSFW goes to the NSFW/paid channels and is never cached: such an entry is stale
+                logger.info(f"[VIDEO CACHE] NSFW playlist, cache not used: url={url}")
+                cached_videos = {}
+                uncached_indices = requested_indices
+        # A descending range never replays from the cache: a stale full cache
+        # re-delivers out of order and a partial one would reach the downloader
+        # with a negative new_count — download the whole range in request order.
+        if len(requested_indices) > 1 and requested_indices[0] > requested_indices[-1]:
+            cached_videos = {}
+            uncached_indices = requested_indices
+        if cached_videos:
             # Reposting cached videos
-            callback_query.answer("🚀 Found in cache! Reposting...", show_alert=False)
+            safe_callback_answer(callback_query, "🚀 Found in cache! Reposting...", show_alert=False)
             try:
                 target_chat_id = getattr(original_message.chat, 'id', user_id)
             except Exception:
                 target_chat_id = user_id
-            for index in requested_indices:
-                if index in cached_videos:
-                    try:
-                        thread_id = getattr(original_message, 'message_thread_id', None)
-                        # Use forward everywhere; in groups try to keep topic via message_thread_id
-                        if thread_id:
-                            from HELPERS.logger import get_log_channel
-                            from HELPERS.porn import is_porn
-                            # Determine the correct log channel based on content type
-                            is_nsfw = is_porn(url, "", "", None)
-                            is_private_chat = getattr(original_message.chat, "type", None) == enums.ChatType.PRIVATE
-                            is_paid = is_nsfw and is_private_chat
-                            logger.info(f"{LoggerMsg.ALWAYS_ASK_URL_ANALYSIS_LOG_MSG}: url={url}, is_nsfw={is_nsfw}, is_private_chat={is_private_chat}, is_paid={is_paid}")
-                            
-                            # Get the correct log channel for reposting
-                            if is_paid:
-                                from_chat_id = get_log_channel("video", paid=True)
-                                channel_type = "PAID"
-                            elif is_nsfw:
-                                from_chat_id = get_log_channel("video", nsfw=True)
-                                channel_type = "NSFW"
-                            else:
-                                from_chat_id = get_log_channel("video")
-                                channel_type = "regular"
-                            
-                            logger.info(f"[VIDEO CACHE] Channel selection: nsfw={is_nsfw}, is_private_chat={is_private_chat}, is_paid={is_paid}, channel_type={channel_type}, from_chat_id={from_chat_id}")
-                            
-                            # Verify we're reposting from a valid log channel
-                            valid_channels = [
-                                get_log_channel("video"),
-                                get_log_channel("video", nsfw=True),
-                                get_log_channel("video", paid=True)
-                            ]
-                            if from_chat_id not in valid_channels:
-                                logger.error(f"CRITICAL: Attempting to repost from wrong channel {from_chat_id}")
-                                continue
-                                
-                            logger.info(f"[VIDEO CACHE] Reposting video {index} from channel {from_chat_id} to user {target_chat_id}, message_id={cached_videos[index]}")
-                            app.forward_messages(
-                                chat_id=target_chat_id,
-                                from_chat_id=from_chat_id,
-                                message_ids=[cached_videos[index]],
-                                message_thread_id=thread_id
-                            )
-                        else:
-                            from HELPERS.logger import get_log_channel
-                            from HELPERS.porn import is_porn
-                            # Determine the correct log channel based on content type
-                            is_nsfw = is_porn(url, "", "", None)
-                            is_private_chat = getattr(original_message.chat, "type", None) == enums.ChatType.PRIVATE
-                            is_paid = is_nsfw and is_private_chat
-                            logger.info(f"{LoggerMsg.ALWAYS_ASK_URL_ANALYSIS_LOG_MSG}: url={url}, is_nsfw={is_nsfw}, is_private_chat={is_private_chat}, is_paid={is_paid}")
-                            
-                            # Get the correct log channel for reposting
-                            if is_paid:
-                                from_chat_id = get_log_channel("video", paid=True)
-                                channel_type = "PAID"
-                            elif is_nsfw:
-                                from_chat_id = get_log_channel("video", nsfw=True)
-                                channel_type = "NSFW"
-                            else:
-                                from_chat_id = get_log_channel("video")
-                                channel_type = "regular"
-                            
-                            logger.info(f"[VIDEO CACHE] Channel selection: nsfw={is_nsfw}, is_private_chat={is_private_chat}, is_paid={is_paid}, channel_type={channel_type}, from_chat_id={from_chat_id}")
-                            
-                            # Verify we're reposting from a valid log channel
-                            valid_channels = [
-                                get_log_channel("video"),
-                                get_log_channel("video", nsfw=True),
-                                get_log_channel("video", paid=True)
-                            ]
-                            if from_chat_id not in valid_channels:
-                                logger.error(f"CRITICAL: Attempting to repost from wrong channel {from_chat_id}")
-                                continue
-                                
-                            logger.info(f"[VIDEO CACHE] Reposting video {index} from channel {from_chat_id} to user {target_chat_id}, message_id={cached_videos[index]}")
-                            forward_kwargs = {
-                                'chat_id': target_chat_id,
-                                'from_chat_id': from_chat_id,
-                                'message_ids': [cached_videos[index]]
-                            }
-                            # Only apply thread_id in groups/channels, not in private chats
-                            if getattr(original_message.chat, "type", None) != enums.ChatType.PRIVATE and thread_id:
-                                forward_kwargs['message_thread_id'] = thread_id
-                            app.forward_messages(**forward_kwargs)
-                    except Exception as e:
-                        logger.warning(f"askq_callback: cached video for index {index} not found: {e}")
+            thread_id = None
+            if getattr(original_message.chat, "type", None) != enums.ChatType.PRIVATE:
+                thread_id = getattr(original_message, 'message_thread_id', None)
+            # Cached items inside the range that still has to be downloaded are left to the
+            # downloader: it looks its range up in the cache again and would repost them twice.
+            if uncached_indices:
+                lo, hi = min(uncached_indices), max(uncached_indices)
+                to_repost = [i for i in requested_indices if i in cached_videos and not lo <= i <= hi]
+            else:
+                to_repost = [i for i in requested_indices if i in cached_videos]
+            from HELPERS.logger import get_log_channel
+            stale, undelivered = repost_playlist_items(app, target_chat_id, get_log_channel("video"), to_repost,
+                                                       cached_videos, thread_id=thread_id)
+            if stale:
+                remove_playlist_cache_entries(get_clean_playlist_url(url), _user_cache_key(user_id, used_quality_key), stale)
+            for index in to_repost:
+                if index not in undelivered:
+                    daily_quota.record(original_message, daily_quota.VIDEO, cached=True)
+            if undelivered:
+                for index in undelivered:
+                    cached_videos.pop(index, None)
+                uncached_indices = [i for i in requested_indices if i not in cached_videos]
             
             # If there are missing videos - download them
             if uncached_indices:
@@ -3650,6 +3800,13 @@ def askq_callback(app, callback_query):
                     except Exception as e:
                         logger.error(f"askq_callback: error forming format: {e}")
                         format_override = "bestvideo+bestaudio/best/bv+ba/best"
+                    # same audio track as askq_callback_logic (DUBS): otherwise the missing
+                    # items came with the default audio and were cached as such
+                    _dub = _cache_audio_lang(user_id)
+                    if _dub:
+                        format_override = (format_override
+                                           .replace("+ba[acodec*=mp4a]", f"+ba[acodec*=mp4a][language^={_dub}]")
+                                           .replace("]+ba/", f"]+ba[language^={_dub}]/"))
                     
                     # Delete processing message before starting download
                     delete_processing_message(app, user_id, proc_msg)
@@ -3730,7 +3887,7 @@ def askq_callback(app, callback_query):
         logger.info(f"[CACHE] Active functions detected for user {user_id}, URL: {url}, skipping cache repost. TRIM: {active_funcs['has_trim']}, SUBS: {active_funcs['has_subs']}, DUBS: {active_funcs['has_dubs']}")
         message_ids = None  # Force skip cache when any function is active
     elif not need_subs and not is_subs_always_ask(user_id) and not send_as_file:
-        message_ids = get_cached_message_ids(url, data)
+        message_ids = get_cached_message_ids(url, _user_cache_key(user_id, data))
         # Если кэш по основному URL не найден, проверяем кэш по уникальной ссылке видео (для одиночных видео из плейлиста)
         if not message_ids:
             try:
@@ -3745,7 +3902,7 @@ def askq_callback(app, callback_query):
                     )
                     # Если это не URL плейлиста, проверяем кэш по уникальной ссылке
                     if video_page_url and video_page_url != url:
-                        message_ids = get_cached_message_ids(video_page_url, data)
+                        message_ids = get_cached_message_ids(video_page_url, _user_cache_key(user_id, data))
                         if message_ids:
                             logger.info(f"🔍 [CACHE] Найдено одиночное видео в кэше по уникальной ссылке: {video_page_url}, quality: {data}")
                             # Обновляем url для дальнейшей обработки
@@ -3754,106 +3911,33 @@ def askq_callback(app, callback_query):
                 logger.warning(f"⚠️ [CACHE] Ошибка при проверке кэша для одиночного видео: {e}")
         
         if message_ids:
-            callback_query.answer("🚀 Found in cache! Forwarding instantly...", show_alert=False)
-            # found_type = None
+            from HELPERS.porn import is_porn
+            if is_porn(url, "", "", None):
+                # NSFW goes to the NSFW/paid channels and is never cached: such an entry is stale
+                logger.info(f"[VIDEO CACHE] NSFW content, cache not used: url={url}")
+                message_ids = None
+        if message_ids:
+            safe_callback_answer(callback_query, "🚀 Found in cache! Forwarding instantly...", show_alert=False)
             try:
-                try:
-                    target_chat_id = getattr(original_message.chat, 'id', user_id)
-                except Exception:
-                    target_chat_id = user_id
+                target_chat_id = getattr(original_message.chat, 'id', user_id)
+            except Exception:
+                target_chat_id = user_id
+            thread_id = None
+            if getattr(original_message.chat, "type", None) != enums.ChatType.PRIVATE:
                 thread_id = getattr(original_message, 'message_thread_id', None)
-                # Only apply thread_id in groups/channels, not in private chats
-                if thread_id and getattr(original_message.chat, "type", None) != enums.ChatType.PRIVATE:
-                    # Forward each to ensure thread id is applied
-                    for mid in message_ids:
-                        from HELPERS.logger import get_log_channel
-                        from HELPERS.porn import is_porn
-                        # Determine if this is paid media (NSFW in private chat)
-                        is_nsfw = is_porn(url, "", "", None)
-                        is_private_chat = getattr(original_message.chat, "type", None) == enums.ChatType.PRIVATE
-                        is_paid = is_nsfw and is_private_chat
-                        logger.info(f"[VIDEO CACHE] URL analysis: url={url}, is_nsfw={is_nsfw}, is_private_chat={is_private_chat}, is_paid={is_paid}")
-                        # Get the correct log channel for reposting
-                        if is_paid:
-                            from_chat_id = get_log_channel("video", paid=True)
-                            channel_type = "PAID"
-                        elif is_nsfw:
-                            from_chat_id = get_log_channel("video", nsfw=True)
-                            channel_type = "NSFW"
-                        else:
-                            from_chat_id = get_log_channel("video")
-                            channel_type = "regular"
-                        
-                        logger.info(f"[VIDEO CACHE] Channel selection: nsfw={is_nsfw}, is_private_chat={is_private_chat}, is_paid={is_paid}, channel_type={channel_type}, from_chat_id={from_chat_id}")
-                        
-                        # Check channel access restrictions
-                        if is_private_chat and channel_type == "NSFW":
-                            logger.info(f"[VIDEO CACHE] Access denied: NSFW cache not allowed in private chat, skipping message {mid}")
-                            continue  # Skip this message
-                        elif not is_private_chat and channel_type == "PAID":
-                            logger.info(f"[VIDEO CACHE] Access denied: Paid cache not allowed in group chat, skipping message {mid}")
-                            continue  # Skip this message
-                        
-                        app.forward_messages(
-                            chat_id=target_chat_id,
-                            from_chat_id=from_chat_id,
-                            message_ids=[mid],
-                            message_thread_id=thread_id
-                        )
-                else:
-                    from HELPERS.logger import get_log_channel
-                    from HELPERS.porn import is_porn
-                    # Determine if this is paid media (NSFW in private chat)
-                    is_nsfw = is_porn(url, "", "", None)
-                    is_private_chat = getattr(original_message.chat, "type", None) == enums.ChatType.PRIVATE
-                    is_paid = is_nsfw and is_private_chat
-                    logger.info(f"[VIDEO CACHE] URL analysis: url={url}, is_nsfw={is_nsfw}, is_private_chat={is_private_chat}, is_paid={is_paid}")
-                    # Get the correct log channel for reposting
-                    if is_paid:
-                        from_chat_id = get_log_channel("video", paid=True)
-                        channel_type = "PAID"
-                    elif is_nsfw:
-                        from_chat_id = get_log_channel("video", nsfw=True)
-                        channel_type = "NSFW"
-                    else:
-                        from_chat_id = get_log_channel("video")
-                        channel_type = "regular"
-                    
-                    logger.info(f"[VIDEO CACHE] Channel selection: nsfw={is_nsfw}, is_private_chat={is_private_chat}, is_paid={is_paid}, channel_type={channel_type}, from_chat_id={from_chat_id}")
-                    
-                    # Check channel access restrictions
-                    if is_private_chat and channel_type == "NSFW":
-                        logger.info(f"[VIDEO CACHE] Access denied: NSFW cache not allowed in private chat, forcing re-download")
-                        # Don't forward, let the function continue to download
-                        return
-                    elif not is_private_chat and channel_type == "PAID":
-                        logger.info(f"[VIDEO CACHE] Access denied: Paid cache not allowed in group chat, forcing re-download")
-                        # Don't forward, let the function continue to download
-                        return
-                    
-                    app.forward_messages(
-                        chat_id=target_chat_id,
-                        from_chat_id=from_chat_id,
-                        message_ids=message_ids
-                    )
+            from HELPERS.logger import get_log_channel
+            reposted, stale = repost_single(app, target_chat_id, get_log_channel("video"), message_ids, thread_id=thread_id)
+            if reposted:
+                daily_quota.record(original_message, daily_quota.VIDEO, cached=True)
                 app.send_message(target_chat_id, safe_get_messages(user_id).VIDEO_SENT_FROM_CACHE_MSG, reply_parameters=ReplyParameters(message_id=original_message.id))
                 media_type = safe_get_messages(user_id).ALWAYS_ASK_AUDIO_TYPE_MSG if data == "mp3" else safe_get_messages(user_id).ALWAYS_ASK_VIDEO_TYPE_MSG
                 log_msg = f"{media_type} sent from cache to user.\nURL: {url}\nUser: {callback_query.from_user.first_name} ({user_id})"
                 send_to_logger(original_message, log_msg)
                 return
-            except Exception as e:
-                logger.error(f"Error forwarding cached video: {e}")
-                # found_type = check_subs_availability(url, user_id, data, return_type=True)
-                subs_enabled = is_subs_enabled(user_id)
-                auto_mode = get_user_subs_auto_mode(user_id)
-                need_subs = (subs_enabled and ((auto_mode and found_type == "auto") or (not auto_mode and found_type == "normal")))
-                if not need_subs:
-                    save_to_video_cache(url, data, [], clear=True)
-                else:
-                    logger.info("Video with subtitles (real subs found and needed) is not cached!")
-                # Don't show error message if we successfully got video from cache
-                # The video was already sent successfully in the try block
-                askq_callback_logic(app, callback_query, data, original_message, url, tags_text, available_langs, proc_msg)
+            if stale:
+                # the cached messages are gone from the log channel: drop the entry and download
+                save_to_video_cache(url, _user_cache_key(user_id, data), [], clear=True)
+            askq_callback_logic(app, callback_query, data, original_message, url, tags_text, available_langs, proc_msg)
             
             # Удаляем Always Ask меню после обработки
             try:
@@ -3877,6 +3961,8 @@ def askq_callback(app, callback_query):
 ###########################
 
 @app.on_callback_query(filters.regex(r"^fallback_gallery_dl\|"))
+# heavy (download/network): own pool, never the dispatcher threads
+@background_handler(label="fallback_gallery_dl_callback")
 def fallback_gallery_dl_callback(app, callback_query):
     """Handle fallback to gallery-dl when yt-dlp fails"""
     from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -3909,7 +3995,7 @@ def fallback_gallery_dl_callback(app, callback_query):
         logger.info(f"Fallback to gallery-dl requested for user {user_id}: {url} (range: {video_start_with}-{video_end_with})")
         
         # Answer callback query
-        callback_query.answer("🔄 Switching to gallery-dl...")
+        safe_callback_answer(callback_query, "🔄 Switching to gallery-dl...")
         
         # Delete the fallback message after clicking the button
         try:
@@ -3945,7 +4031,7 @@ def fallback_gallery_dl_callback(app, callback_query):
     except Exception as e:
         logger.error(f"Error in fallback_gallery_dl_callback: {e}")
         try:
-            callback_query.answer("❌ Error switching to gallery-dl", show_alert=True)
+            safe_callback_answer(callback_query, "❌ Error switching to gallery-dl", show_alert=True)
         except Exception:
             pass
 
@@ -3962,7 +4048,7 @@ def show_manual_quality_menu(app, callback_query):
     # Extract URL and tags from the callback
     original_message = callback_query.message.reply_to_message
     if not original_message:
-        callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_ERROR_ORIGINAL_MESSAGE_NOT_FOUND_MSG, show_alert=True)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_ERROR_ORIGINAL_MESSAGE_NOT_FOUND_MSG, show_alert=True)
         callback_query.message.delete()
         return
     
@@ -3978,7 +4064,7 @@ def show_manual_quality_menu(app, callback_query):
             url = url_match.group(0)
     
     if not url:
-        callback_query.answer("❌ Error: URL not found.", show_alert=True)
+        safe_callback_answer(callback_query, "❌ Error: URL not found.", show_alert=True)
         callback_query.message.delete()
         return
     
@@ -4017,9 +4103,9 @@ def show_manual_quality_menu(app, callback_query):
     elif is_playlist:
         _, video_start_with, video_end_with, _, _, _, _ = extract_url_range_tags(original_text)
         playlist_range = (video_start_with, video_end_with)
-        cached_qualities = get_cached_playlist_qualities(get_clean_playlist_url(url)) if not send_as_file else set()
+        cached_qualities = _user_cached_playlist_qualities(get_clean_playlist_url(url), user_id) if not send_as_file else set()
     else:
-        cached_qualities = get_cached_qualities(url) if not send_as_file else set()
+        cached_qualities = _user_cached_qualities(url, user_id) if not send_as_file else set()
     
     # Create manual quality buttons
     manual_qualities = ["144p", "240p", "360p", "480p", "720p", "1080p", "1440p", "2160p", "4320p"]
@@ -4041,7 +4127,7 @@ def show_manual_quality_menu(app, callback_query):
             else:
                 # Для прямого порядка
                 indices = list(range(start, end + 1))
-            n_cached = get_cached_playlist_count(get_clean_playlist_url(url), quality, indices)
+            n_cached = get_cached_playlist_count(get_clean_playlist_url(url), _user_cache_key(user_id, quality), indices)
             total = len(indices)
             # Проверяем, должен ли админ видеть звездочки для NSFW
             should_show_star = is_nsfw and is_private_chat and should_apply_limits_to_admin(user_id=user_id, message=callback_query.message)
@@ -4084,7 +4170,7 @@ def show_manual_quality_menu(app, callback_query):
             indices = list(range(start, end - 1, -1))
         else:
             indices = list(range(start, end + 1))
-        n_cached = get_cached_playlist_count(get_clean_playlist_url(url), "best", indices)
+        n_cached = get_cached_playlist_count(get_clean_playlist_url(url), _user_cache_key(user_id, "best"), indices)
         total = len(indices)
         # Проверяем, должен ли админ видеть звездочки для NSFW
         should_show_star = is_nsfw and is_private_chat and should_apply_limits_to_admin(user_id=user_id, message=callback_query.message)
@@ -4132,7 +4218,7 @@ def show_manual_quality_menu(app, callback_query):
             indices = list(range(start, end - 1, -1))
         else:
             indices = list(range(start, end + 1))
-        n_cached = get_cached_playlist_count(get_clean_playlist_url(url), quality_key, indices)
+        n_cached = get_cached_playlist_count(get_clean_playlist_url(url), _user_cache_key(user_id, quality_key), indices)
         total = len(indices)
         # Проверяем, должен ли админ видеть звездочки для NSFW
         should_show_star = is_nsfw and is_private_chat and should_apply_limits_to_admin(user_id=user_id, message=callback_query.message)
@@ -4220,7 +4306,7 @@ def show_manual_quality_menu(app, callback_query):
                 callback_query.edit_message_caption(caption=cap, parse_mode=enums.ParseMode.HTML, reply_markup=keyboard)
             else:
                 callback_query.edit_message_text(text=cap, parse_mode=enums.ParseMode.HTML, reply_markup=keyboard)
-            callback_query.answer("Меню выбора качества открыто.")
+            safe_callback_answer(callback_query, "Меню выбора качества открыто.")
             return
         except Exception as ee:
             # Если не получилось отредактировать (например, MESSAGE_ID_INVALID) — шлём новое сообщение
@@ -4233,13 +4319,14 @@ def show_manual_quality_menu(app, callback_query):
         app.send_message(chat_id, cap, parse_mode=enums.ParseMode.HTML, reply_markup=keyboard,
                          reply_parameters=ReplyParameters(message_id=ref_id))
         if callback_query:
-            callback_query.answer("Меню выбора качества открыто.")
+            safe_callback_answer(callback_query, "Меню выбора качества открыто.")
     except Exception as e2:
         logger.error(f"Error showing manual quality menu (fallback): {e2}")
         if callback_query:
-            callback_query.answer("❌ Не удалось открыть меню выбора качества.", show_alert=True)
+            safe_callback_answer(callback_query, "❌ Не удалось открыть меню выбора качества.", show_alert=True)
 
 def show_other_qualities_menu(app, callback_query, page=0):
+    safe_callback_answer(callback_query, "")  # Issue #470: acknowledge before extraction
     messages = safe_get_messages(callback_query.from_user.id)
     """Show all available qualities from yt-dlp -F output with pagination"""
     from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -4247,19 +4334,7 @@ def show_other_qualities_menu(app, callback_query, page=0):
     
     # Local safe wrapper to avoid noisy QueryIdInvalid when answering twice/late
     def _safe_answer(text, show_alert=False):
-        messages = safe_get_messages(user_id)
-        try:
-            callback_query.answer(text, show_alert=show_alert)
-        except Exception as e:
-            if 'QUERY_ID_INVALID' in str(e).upper():
-                return
-            try:
-                # Some environments provide .MESSAGE_ID_INVALID
-                if 'MESSAGE_ID_INVALID' in str(e).upper():
-                    return
-            except Exception:
-                pass
-            raise
+        safe_callback_answer(callback_query, text, show_alert=show_alert)
     
     # Check if we have cached formats for this URL
     url = None
@@ -4322,7 +4397,7 @@ def show_other_qualities_menu(app, callback_query, page=0):
     # Extract URL from the callback
     original_message = callback_query.message.reply_to_message
     if not original_message:
-        callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_ERROR_ORIGINAL_MESSAGE_NOT_FOUND_MSG, show_alert=True)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_ERROR_ORIGINAL_MESSAGE_NOT_FOUND_MSG, show_alert=True)
         callback_query.message.delete()
         return
     
@@ -4338,7 +4413,7 @@ def show_other_qualities_menu(app, callback_query, page=0):
             url = url_match.group(0)
     
     if not url:
-        callback_query.answer("❌ Error: URL not found.", show_alert=True)
+        safe_callback_answer(callback_query, "❌ Error: URL not found.", show_alert=True)
         callback_query.message.delete()
         return
     
@@ -4514,7 +4589,7 @@ def show_other_qualities_menu(app, callback_query, page=0):
         
         if not send_as_file and not should_disable_cache:
             try:
-                cached_qualities = get_cached_qualities(url)
+                cached_qualities = _user_cached_qualities(url, user_id)
             except Exception:
                 pass
         
@@ -4664,7 +4739,7 @@ def show_formats_from_cache(app, callback_query, format_lines, page, url):
     
     if not send_as_file and not should_disable_cache:
         try:
-            cached_qualities = get_cached_qualities(url)
+            cached_qualities = _user_cached_qualities(url, user_id)
         except Exception:
             pass
     
@@ -4731,7 +4806,7 @@ def show_formats_from_cache(app, callback_query, format_lines, page, url):
             callback_query.edit_message_caption(caption=cap, parse_mode=enums.ParseMode.HTML, reply_markup=keyboard)
         else:
             callback_query.edit_message_text(text=cap, parse_mode=enums.ParseMode.HTML, reply_markup=keyboard)
-        callback_query.answer(f"{safe_get_messages(user_id).ALWAYS_ASK_FORMATS_PAGE_FROM_CACHE_MSG} {page + 1}/{total_pages} {safe_get_messages(user_id).ALWAYS_ASK_FROM_CACHE_MSG}")
+        safe_callback_answer(callback_query, f"{safe_get_messages(user_id).ALWAYS_ASK_FORMATS_PAGE_FROM_CACHE_MSG} {page + 1}/{total_pages} {safe_get_messages(user_id).ALWAYS_ASK_FROM_CACHE_MSG}")
     except Exception as e:
         # Fallback: send new message
         try:
@@ -4739,10 +4814,10 @@ def show_formats_from_cache(app, callback_query, format_lines, page, url):
             ref_id = callback_query.message.reply_to_message.id if callback_query.message.reply_to_message else None
             app.send_message(chat_id, cap, parse_mode=enums.ParseMode.HTML, reply_markup=keyboard,
                            reply_parameters=ReplyParameters(message_id=ref_id) if ref_id else None)
-            callback_query.answer(f"{safe_get_messages(user_id).ALWAYS_ASK_FORMATS_PAGE_FROM_CACHE_MSG} {page + 1}/{total_pages} {safe_get_messages(user_id).ALWAYS_ASK_FROM_CACHE_MSG}")
+            safe_callback_answer(callback_query, f"{safe_get_messages(user_id).ALWAYS_ASK_FORMATS_PAGE_FROM_CACHE_MSG} {page + 1}/{total_pages} {safe_get_messages(user_id).ALWAYS_ASK_FROM_CACHE_MSG}")
         except Exception as e2:
             logger.error(f"Error showing cached formats: {e2}")
-            callback_query.answer("❌ Error showing formats menu", show_alert=True)
+            safe_callback_answer(callback_query, "❌ Error showing formats menu", show_alert=True)
 
 # --- Always ask processing ---
 def sort_quality_key(quality_key):
@@ -4805,9 +4880,9 @@ def create_cached_qualities_menu(app, message, url, tags, proc_msg, user_id, ori
         if send_as_file:
             cached_qualities = set()
         elif is_playlist and playlist_range:
-            cached_qualities = get_cached_playlist_qualities(get_clean_playlist_url(url))
+            cached_qualities = _user_cached_playlist_qualities(get_clean_playlist_url(url), user_id)
         else:
-            cached_qualities = get_cached_qualities(url)
+            cached_qualities = _user_cached_qualities(url, user_id)
         
         if not cached_qualities:
             logger.info(f"No cached qualities found for user {user_id}")
@@ -4869,7 +4944,7 @@ def create_cached_qualities_menu(app, message, url, tags, proc_msg, user_id, ori
                         indices = list(range(start, end - 1, -1))
                     else:
                         indices = list(range(start, end + 1))
-                    n_cached = get_cached_playlist_count(get_clean_playlist_url(url), quality_key, indices)
+                    n_cached = get_cached_playlist_count(get_clean_playlist_url(url), _user_cache_key(user_id, quality_key), indices)
                     total = len(indices)
                     # Get suffix emoji for active functions (TRIM, DUBS, SUBS)
                     # Check if cache should be disabled
@@ -4897,7 +4972,7 @@ def create_cached_qualities_menu(app, message, url, tags, proc_msg, user_id, ori
                                 )
                                 # Если это не URL плейлиста, проверяем кэш по уникальной ссылке
                                 if video_page_url and video_page_url != url:
-                                    single_video_cached = get_cached_message_ids(video_page_url, quality_key)
+                                    single_video_cached = get_cached_message_ids(video_page_url, _user_cache_key(user_id, quality_key))
                                     if single_video_cached:
                                         is_cached = True
                                         logger.info(f"🔍 [CACHE] Найдено одиночное видео в кэше по уникальной ссылке: {video_page_url}, quality: {quality_key}")
@@ -4933,7 +5008,7 @@ def create_cached_qualities_menu(app, message, url, tags, proc_msg, user_id, ori
                     indices = list(range(start, end - 1, -1))
                 else:
                     indices = list(range(start, end + 1))
-                n_cached = get_cached_playlist_count(get_clean_playlist_url(url), quality_key, indices)
+                n_cached = get_cached_playlist_count(get_clean_playlist_url(url), _user_cache_key(user_id, quality_key), indices)
                 total = len(indices)
                 # Get suffix emoji for active functions (TRIM, DUBS, SUBS)
                 # Check if cache should be disabled
@@ -5073,7 +5148,17 @@ def create_cached_qualities_menu(app, message, url, tags, proc_msg, user_id, ori
 
 # @reply_with_keyboard
 def delete_processing_message(app, user_id, proc_msg):
-    """Delete processing message if it exists"""
+    """Delete processing message if it exists.
+
+    proc_msg is legitimately absent in most callback flows (issue #474): the
+    "Processing..." message is already removed when the quality menu is
+    rendered, delete_processing_message() runs several times per download
+    (callback handler, then down_and_up_with_format) and clears the cache on
+    the first call, some callers pass None explicitly, and the in-memory cache
+    is empty after a bot restart. Fall back to the per-user cache and treat
+    "nothing to delete" as a normal no-op."""
+    if proc_msg is None:
+        proc_msg = get_user_proc_msg(user_id)
     if proc_msg:
         try:
 
@@ -5081,12 +5166,13 @@ def delete_processing_message(app, user_id, proc_msg):
             from HELPERS.safe_messeger import safe_delete_messages
             safe_delete_messages(chat_id=user_id, message_ids=[proc_msg.id], revoke=True)
             logger.info(f"Successfully deleted processing message {proc_msg.id}")
-            # Clear from cache after successful deletion
-            clear_user_proc_msg(user_id)
+            # Do not clear a newer session's processing message (issue #474).
+            if get_user_proc_msg(user_id) is proc_msg:
+                clear_user_proc_msg(user_id)
         except Exception as e:
             logger.warning(f"Failed to delete processing message: {e}")
     else:
-        logger.warning(f"proc_msg is None for user {user_id}, cannot delete processing message")
+        logger.debug(f"No processing message to delete for user {user_id} (already removed)")
 
 def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, download_dir=None, original_message_id=None):
     """Show quality selection menu for video"""
@@ -5108,7 +5194,9 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
         messages = safe_get_messages(message.chat.id)
     from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
     user_id = message.chat.id
-    
+    if cb is not None:
+        safe_callback_answer(cb, "")  # Issue #470: acknowledge before extraction
+
     # Per-URL extraction-failure cooldown (issue #445): if this user just tried
     # this URL and it failed extraction, short-circuit with a "recently tried"
     # message instead of re-running the expensive yt-dlp extraction. This breaks
@@ -5231,7 +5319,7 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
     # Clean the cache of subtitles only on initial open (when no callback provided).
     # On filter toggles (when cb is not None), we KEEP the cache to avoid re-fetching subtitles.
     if cb is None:
-        clear_subs_check_cache()
+        clear_subs_check_cache(user_id)
     # --- checking the range of the range for Always ASK Menu ---
     original_text = message.text or message.caption or ""
     is_playlist = is_playlist_with_range(original_text)
@@ -5283,9 +5371,9 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
             _, video_start_with, video_end_with, _, _, _, _ = extract_url_range_tags(original_text)
             logger.info(f"🔍 [DEBUG] ask_quality_menu: после extract_url_range_tags: video_start_with={video_start_with}, video_end_with={video_end_with}")
             playlist_range = (video_start_with, video_end_with)
-            cached_qualities = get_cached_playlist_qualities(get_clean_playlist_url(url)) if not send_as_file else set()
+            cached_qualities = _user_cached_playlist_qualities(get_clean_playlist_url(url), user_id) if not send_as_file else set()
         else:
-            cached_qualities = get_cached_qualities(url) if not send_as_file else set()
+            cached_qualities = _user_cached_qualities(url, user_id) if not send_as_file else set()
         # Try load cached info first to make UI instant
         info = load_ask_info(user_id, url)
         if not info:
@@ -5306,8 +5394,15 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
             try:
                 info = get_video_formats(url, user_id, playlist_start_index, cookies_already_checked=True, playlist_end_index=playlist_end_index)
                 logger.info(f"✅ [DEBUG] get_video_formats выполнен успешно")
-                # Clear per-URL extraction-failure cache on success (issue #445)
-                _clear_extract_fail(user_id, url)
+                # Clear per-URL extraction-failure cache on success (issue #445).
+                # get_video_formats() reports most failures as an {'error': ...}
+                # dict instead of raising; clearing on those reset the counter
+                # right before _record_extract_fail() below, so it never got
+                # past 1 and the cooldown never engaged (issues #476, #479).
+                if info and not _is_error_info(info):
+                    _clear_extract_fail(user_id, url)
+                if not info:
+                    raise ValueError("No video information returned by extractor")
                 logger.info(f"   info type: {type(info)}")
                 if isinstance(info, dict):
                     logger.info(f"   info keys: {list(info.keys())}")
@@ -5316,10 +5411,10 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                     if 'formats' in info:
                         logger.info(f"   formats count: {len(info.get('formats', []))}")
             except Exception as e:
-                logger.error(f"❌ [DEBUG] Ошибка в get_video_formats: {e}")
-                logger.error(f"   Тип ошибки: {type(e)}")
-                logger.error(f"   Строка ошибки: {str(e)}")
-                raise e
+                # Re-raised to the outer handler, which classifies and logs it
+                # once at the right level; avoid three extra ERROR lines here.
+                logger.debug(f"get_video_formats raised {type(e).__name__}: {e}")
+                raise
             
             # Check for live stream detection (only if detection is enabled)
             if isinstance(info, dict) and info.get('error') == 'LIVE_STREAM_DETECTED':
@@ -5335,13 +5430,17 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                         "• You can see the final video length</blockquote>\n\n"
                         "Once the stream is completed, you'll be able to download it as a regular video."
                     )
+                    _record_extract_fail(user_id, url)  # Issue #445: terminal extraction outcome
                     send_error_to_user(message, live_stream_message)
                     return
             
             # Check for TikTok private account error
             if isinstance(info, dict) and info.get('error') == 'TIKTOK_PRIVATE_ACCOUNT':
                 logger.info(f"TikTok private account detected in ask_quality_menu for user {user_id}: {url}")
-                
+                # Deterministic until the user sends cookies: count it for the
+                # per-URL cooldown like other terminal failures (issue #445).
+                _record_extract_fail(user_id, url)
+
                 # Extract username from TikTok URL
                 import re
                 username_match = re.search(r'tiktok\.com/@([^/?]+)', url)
@@ -5384,9 +5483,16 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                     range_info = ""
                     range_examples = ""
                 
+                # Issue #480: image-only pins are a normal gallery-dl use case.
+                # Raw extractor errors belong in logs, not the fallback menu.
+                logger.info(f"Gallery-dl recommendation for {url}: {original_error}")
+                _fallback_intro = _ask_error_message(user_id, _classify_ask_error(original_error, url))
+                if '[pinterest]' in original_error.lower() and 'no video formats found' in original_error.lower():
+                    _fallback_intro = safe_get_messages(user_id).ALWAYS_ASK_PINTEREST_NO_VIDEO_MSG
+                if not _fallback_intro:
+                    _fallback_intro = f"{safe_get_messages(user_id).ALWAYS_ASK_YTDLP_CANNOT_PROCESS_MSG}{range_info}</b>"
                 fallback_message = (
-                    f"{safe_get_messages(user_id).ALWAYS_ASK_YTDLP_CANNOT_PROCESS_MSG}{range_info}</b>\n\n"
-                    f"<b>Error:</b> <code>{original_error[:200]}{'...' if len(original_error) > 200 else ''}</code>\n\n"
+                    f"{_fallback_intro}\n\n"
                     f"{safe_get_messages(user_id).ALWAYS_ASK_SYSTEM_RECOMMENDS_GALLERY_DL_MSG}\n\n"
                     f"{safe_get_messages(user_id).ALWAYS_ASK_OPTIONS_MSG}\n"
                     f"{range_examples}"
@@ -5451,34 +5557,36 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                 logger.warning(f"ask_quality_menu: get_video_formats returned {_ask_err_kind} for {url}")
                 # Record extraction failure for per-URL cooldown (issue #445)
                 _record_extract_fail(user_id, url)
+                _ask_err_cat = None
+                _ask_err_preformatted = False
                 if _ask_err_kind == 'PERMANENT_UNAVAILABLE':
-                    # Use classify_yt_dlp_error on the original error text for a more
-                    # specific user-facing message when available (issues #436, #394, #440).
+                    # Map the original error text to a specific user-facing
+                    # message (issues #352 members-only, #360 age, #359 geo,
+                    # #386 cookies required, #436/#394/#440 sign-in, #477 HTTP
+                    # 4xx, #484 extractor). Those messages carry their own
+                    # emoji/markup, so they are sent as-is.
                     _orig_err = info.get('original_error') or ''
-                    from CONFIG.errors import classify_yt_dlp_error
-                    _perm_cat = classify_yt_dlp_error(_orig_err, url)
-                    if _perm_cat == 'SIGN_IN_REQUIRED':
-                        _ask_err_text = safe_get_messages(user_id).ALWAYS_ASK_SIGN_IN_REQUIRED_MSG
-                    elif _perm_cat == 'EXTRACTOR_ERROR':
-                        _ask_err_text = safe_get_messages(user_id).ALWAYS_ASK_EXTRACTOR_ERROR_MSG
-                    elif _perm_cat == 'VIDEO_UNAVAILABLE':
-                        _ask_err_text = safe_get_messages(user_id).ALWAYS_ASK_VIDEO_UNAVAILABLE_MSG
+                    _ask_err_cat = _classify_ask_error(_orig_err, url)
+                    _ask_err_text = _ask_error_message(user_id, _ask_err_cat)
+                    # The playlist-specific wording is only accurate for
+                    # playlist URLs; single videos (youtu.be/<id>, /live/,
+                    # m.youtube.com/watch?v=, Instagram reels) that fail
+                    # with a permanent error used to be shown "No videos
+                    # found in playlist" which misled users (issue #389).
+                    _looks_like_playlist = False
+                    try:
+                        from URL_PARSERS.playlist_utils import is_playlist_url as _is_pl
+                        _looks_like_playlist = _is_pl(url)
+                    except Exception:
+                        _looks_like_playlist = ('list=' in url.lower()) or ('/playlist' in url.lower())
+                    if _looks_like_playlist and _ask_err_cat in (None, 'VIDEO_UNAVAILABLE'):
+                        _ask_err_text = safe_get_messages(user_id).ALWAYS_ASK_NO_VIDEOS_FOUND_IN_PLAYLIST_MSG
+                    elif _ask_err_text:
+                        _ask_err_preformatted = True
                     else:
-                        # The playlist-specific wording is only accurate for
-                        # playlist URLs; single videos (youtu.be/<id>, /live/,
-                        # m.youtube.com/watch?v=, Instagram reels) that fail
-                        # with a permanent error used to be shown "No videos
-                        # found in playlist" which misled users (issue #389).
-                        _looks_like_playlist = False
-                        try:
-                            from URL_PARSERS.playlist_utils import is_playlist_url as _is_pl
-                            _looks_like_playlist = _is_pl(url)
-                        except Exception:
-                            _looks_like_playlist = ('list=' in url.lower()) or ('/playlist' in url.lower())
-                        if _looks_like_playlist:
-                            _ask_err_text = safe_get_messages(user_id).ALWAYS_ASK_NO_VIDEOS_FOUND_IN_PLAYLIST_MSG
-                        else:
-                            _ask_err_text = safe_get_messages(user_id).ALWAYS_ASK_VIDEO_UNAVAILABLE_MSG
+                        _ask_err_text = safe_get_messages(user_id).ALWAYS_ASK_VIDEO_UNAVAILABLE_MSG
+                        _ask_err_preformatted = True
+                    logger.info(f"ask_quality_menu: permanent error category={_ask_err_cat} for {url}")
                 elif _ask_err_kind == 'RATE_LIMITED':
                     # Distinguish YouTube "try again later" (issue #446) from a
                     # generic 429/rate-limit for a more accurate message.
@@ -5490,7 +5598,7 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                         _ask_err_text = safe_get_messages(user_id).ALWAYS_ASK_PLEASE_TRY_AGAIN_LATER_MSG
                 else:
                     _ask_err_text = safe_get_messages(user_id).ALWAYS_ASK_UNSUPPORTED_URL_MSG
-                send_error_to_user(message, f"❌ <b>{_ask_err_text}</b>")
+                send_error_to_user(message, _ask_err_text if _ask_err_preformatted else f"❌ <b>{_ask_err_text}</b>")
                 if _ask_err_kind == 'UNSUPPORTED_URL':
                     try:
                         safe_send_message(user_id, safe_get_messages(user_id).ERROR_CHECK_SUPPORTED_SITES_MSG, reply_parameters=ReplyParameters(message_id=message.id), parse_mode=enums.ParseMode.HTML)
@@ -5498,7 +5606,8 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                         logger.warning(f"Failed to send supported-sites hint: {_hint_err}")
                 # If videos in a playlist are unavailable (private/age/deleted) the
                 # playlist itself may still exist and a cookie can grant access (issue #357).
-                if _ask_err_kind == 'PERMANENT_UNAVAILABLE':
+                # Skip the hint where cookies cannot help (premiere, HTTP 4xx, ...).
+                if _ask_err_kind == 'PERMANENT_UNAVAILABLE' and _ask_err_cat not in _ASK_ERROR_NO_COOKIE_HINT:
                     try:
                         safe_send_message(user_id, safe_get_messages(user_id).SAVE_AS_COOKIE_HINT, reply_parameters=ReplyParameters(message_id=message.id), parse_mode=enums.ParseMode.HTML)
                     except Exception as _cookie_hint_err:
@@ -5515,6 +5624,18 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                 # Record extraction failure for per-URL cooldown (issue #445)
                 _record_extract_fail(user_id, url)
                 send_error_to_user(message, f"❌ <b>{safe_get_messages(user_id).ALWAYS_ASK_ERROR_GETTING_AVAILABLE_FORMATS_MSG}</b>")
+                return
+
+            # Any other failure dict (e.g. "Failed to extract video information
+            # with all available proxies" after the proxy chain gave up) used to
+            # be cached by save_ask_info() and rendered as a format-less menu,
+            # without counting towards the per-URL cooldown (issues #445, #476).
+            if _is_error_info(info):
+                _other_err = str(info.get('original_error') or info.get('error'))
+                logger.warning(f"ask_quality_menu: get_video_formats failed for {url}: {_other_err[:200]}")
+                _record_extract_fail(user_id, url)
+                _other_text = _ask_error_message(user_id, _classify_ask_error(_other_err, url))
+                send_error_to_user(message, _other_text or f"❌ <b>{safe_get_messages(user_id).ALWAYS_ASK_ERROR_GETTING_AVAILABLE_FORMATS_MSG}</b>")
                 return
 
             # Save minimal info to cache
@@ -5542,54 +5663,10 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
             thumb_dir = os.path.join("users", str(user_id))
             create_directory(thumb_dir)
         
-        # Для плейлистов скачиваем обложки для всех видео
-        playlist_entries = (info.get('_playlist_entries') if isinstance(info, dict) else None)
-        if is_playlist and playlist_entries and isinstance(playlist_entries, list):
-            logger.info(f"🔍 [DEBUG] Плейлист обнаружен, скачиваем обложки для {len(playlist_entries)} видео")
-            for entry in playlist_entries:
-                if not entry:
-                    continue
-                entry_id = entry.get('id')
-                entry_url = entry.get('url') or entry.get('webpage_url')
-                if not entry_id:
-                    continue
-                
-                # Для YouTube используем специальную функцию
-                # Безопасная проверка домена через urlparse
-                is_youtube_domain = False
-                try:
-                    from urllib.parse import urlparse
-                    parsed_url = urlparse(url)
-                    url_hostname = (parsed_url.hostname or '').lower()
-                    is_youtube_domain = url_hostname in ('youtube.com', 'www.youtube.com', 'youtu.be', 'www.youtu.be') or \
-                                       url_hostname.endswith('.youtube.com') or url_hostname.endswith('.youtu.be')
-                except Exception:
-                    pass
-                
-                if is_youtube_domain and entry_id:
-                    entry_thumb_path = os.path.join(thumb_dir, f"yt_thumb_{entry_id}.jpg")
-                    try:
-                        # Используем URL конкретного видео, если доступен
-                        entry_video_url = entry_url or f"https://www.youtube.com/watch?v={entry_id}"
-                        download_thumbnail(entry_id, entry_thumb_path, entry_video_url)
-                        logger.info(f"✅ Скачана обложка для видео {entry_id}: {entry_thumb_path}")
-                    except Exception as e:
-                        logger.warning(f"⚠️ Не удалось скачать обложку для видео {entry_id}: {e}")
-                elif entry_url:
-                    # Для других сервисов используем универсальный загрузчик
-                    try:
-                        # Используем функцию extract_service_info для определения сервиса
-                        from URL_PARSERS.thumbnail_downloader import extract_service_info
-                        service, _ = extract_service_info(entry_url)
-                        
-                        if service and service != 'unknown':
-                            entry_thumb_path = os.path.join(thumb_dir, f"{service}_thumb_{entry_id}.jpg")
-                            # Для плейлистов передаем app и message для возможности извлечения из Telegram embed
-                            if download_universal_thumbnail(entry_url, entry_thumb_path, user_id, app=app, message=message):
-                                logger.info(f"✅ Скачана обложка для видео {entry_id}: {entry_thumb_path}")
-                    except Exception as e:
-                        logger.warning(f"⚠️ Не удалось скачать обложку для видео {entry_id}: {e}")
-        
+        # Only the first video's cover is shown in the menu. The covers of the other
+        # playlist entries used to be fetched here one by one before the menu appeared
+        # (a yt-dlp extraction each for non-YouTube services) and were never used:
+        # every item gets its own cover when it is uploaded.
         # Скачиваем обложку для первого видео (для отображения в меню)
         # Безопасная проверка домена через urlparse
         is_youtube_domain = False
@@ -5621,7 +5698,10 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                     thumb_path = os.path.join(thumb_dir, f"{service}_thumb_{video_id or 'unknown'}.jpg")
                     try:
                         # Передаем app и message для возможности извлечения из Telegram embed
-                        if download_universal_thumbnail(url, thumb_path, user_id, app=app, message=message):
+                        # the cover URL is already in `info` (one HTTP request); the universal
+                        # downloader would extract the page with yt-dlp a second time
+                        if download_thumbnail_from_info(info, thumb_path) or \
+                                download_universal_thumbnail(url, thumb_path, user_id, app=app, message=message):
                             thumb_path = thumb_path
                         else:
                             # Fallback: попробуем скачать обложку из метаданных yt-dlp
@@ -5819,44 +5899,11 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                     start, end = playlist_range
                     has_negative = start < 0 or end < 0
                     
-                    if has_negative:
-                        # Для отрицательных индексов сначала создаем список с отрицательными значениями
-                        if abs(start) < abs(end):
-                            indices = list(range(start, end - 1, -1))
-                        else:
-                            indices = list(range(start, end + 1, 1))
-                        
-                        # Преобразуем отрицательные индексы в положительные для проверки кэша
-                        # (в кэше они хранятся как положительные индексы)
-                        try:
-                            from DOWN_AND_UP.yt_dlp_hook import get_video_formats
-                            temp_info = get_video_formats(url, user_id, 1, True, False, 1)
-                            if temp_info and isinstance(temp_info, dict):
-                                if "entries" in temp_info:
-                                    total_playlist_count = len(temp_info["entries"])
-                                elif "_playlist_entries" in temp_info:
-                                    total_playlist_count = len(temp_info["_playlist_entries"])
-                                else:
-                                    total_playlist_count = None
-                                
-                                if total_playlist_count:
-                                    # Преобразуем отрицательные индексы в положительные
-                                    converted_indices = []
-                                    for neg_idx in indices:
-                                        if neg_idx < 0:
-                                            pos_idx = total_playlist_count + neg_idx + 1
-                                            converted_indices.append(pos_idx)
-                                        else:
-                                            converted_indices.append(neg_idx)
-                                    indices = converted_indices
-                        except Exception as e:
-                            logger.warning(f"Failed to convert negative indices for cache check: {e}")
-                    elif start > end:
-                        indices = list(range(start, end - 1, -1))
-                    else:
-                        indices = list(range(start, end + 1))
+                    # resolved once per menu (cached), not once per quality button
+                    indices = (playlist_indices_for_range(start, end, url, user_id, True, False)
+                        or range_indices(start, end))
                     
-                    n_cached = get_cached_playlist_count(get_clean_playlist_url(url), q, indices)
+                    n_cached = get_cached_playlist_count(get_clean_playlist_url(url), _user_cache_key(user_id, q), indices)
                     total = len(indices)
                     postfix = f" ({n_cached}/{total})"
                     is_cached = n_cached > 0
@@ -5876,7 +5923,7 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                         # Если это не URL плейлиста, проверяем кэш по уникальной ссылке
                         if video_page_url != url and video_page_url:
                             try:
-                                single_video_cached = get_cached_message_ids(video_page_url, q)
+                                single_video_cached = get_cached_message_ids(video_page_url, _user_cache_key(user_id, q))
                                 if single_video_cached:
                                     is_cached = True
                                     logger.info(f"🔍 [CACHE] Найдено одиночное видео в кэше по уникальной ссылке: {video_page_url}, quality: {q}")
@@ -6765,7 +6812,7 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                         indices = list(range(start, end - 1, -1))
                     else:
                         indices = list(range(start, end + 1))
-                    n_cached = get_cached_playlist_count(get_clean_playlist_url(url), quality_key, indices)
+                    n_cached = get_cached_playlist_count(get_clean_playlist_url(url), _user_cache_key(user_id, quality_key), indices)
                     total = len(indices)
                     # Get suffix emoji for active functions (TRIM, DUBS, SUBS)
                     # Check if cache should be disabled
@@ -6805,7 +6852,7 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                         # Если это не URL плейлиста, проверяем кэш по уникальной ссылке
                         if video_page_url != url and video_page_url:
                             try:
-                                single_video_cached = get_cached_message_ids(video_page_url, quality_key)
+                                single_video_cached = get_cached_message_ids(video_page_url, _user_cache_key(user_id, quality_key))
                                 if single_video_cached:
                                     is_cached = True
                                     logger.info(f"🔍 [CACHE] Найдено одиночное видео в кэше по уникальной ссылке: {video_page_url}, quality: {quality_key}")
@@ -6851,7 +6898,7 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                         indices = list(range(start, end - 1, -1))
                     else:
                         indices = list(range(start, end + 1))
-                    n_cached = get_cached_playlist_count(get_clean_playlist_url(url), quality_key, indices)
+                    n_cached = get_cached_playlist_count(get_clean_playlist_url(url), _user_cache_key(user_id, quality_key), indices)
                     total = len(indices)
                     # Проверяем, должен ли админ видеть звездочки для NSFW
                     should_show_star = is_nsfw and is_private_chat and should_apply_limits_to_admin(user_id=user_id, message=message)
@@ -6874,7 +6921,7 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                                 )
                                 # Если это не URL плейлиста, проверяем кэш по уникальной ссылке
                                 if video_page_url and video_page_url != url:
-                                    single_video_cached = get_cached_message_ids(video_page_url, quality_key)
+                                    single_video_cached = get_cached_message_ids(video_page_url, _user_cache_key(user_id, quality_key))
                                     if single_video_cached:
                                         is_cached = True
                                         logger.info(f"🔍 [CACHE] Найдено одиночное видео в кэше по уникальной ссылке: {video_page_url}, quality: {quality_key}")
@@ -6905,7 +6952,7 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                     indices = list(range(start, end - 1, -1))
                 else:
                     indices = list(range(start, end + 1))
-                n_cached = get_cached_playlist_count(get_clean_playlist_url(url), quality_key, indices)
+                n_cached = get_cached_playlist_count(get_clean_playlist_url(url), _user_cache_key(user_id, quality_key), indices)
                 total = len(indices)
                 # Проверяем, должен ли админ видеть звездочки для NSFW
                 should_show_star = is_nsfw and is_private_chat and should_apply_limits_to_admin(user_id=user_id, message=message)
@@ -7221,10 +7268,9 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
         else:
             # Fallback: send new message
             if proc_msg:
-                try:
-                    safe_delete_messages(chat_id=user_id, message_ids=[proc_msg.id])
-                except Exception:
-                    pass
+                # Also drops it from the per-user cache so later callbacks do
+                # not try to delete an already-removed message (issue #474).
+                delete_processing_message(app, user_id, proc_msg)
                 proc_msg = None
             # Try to send with keyboard first
             try:
@@ -7282,8 +7328,20 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
         return
     except Exception as e:
         import traceback
-        logger.error(f"Error retrieving video information for user {user_id}: {str(e)}")
-        logger.error(f"Full traceback:\n{traceback.format_exc()}")
+        # Must exist before any branch reads it: it was only assigned inside the
+        # gallery-dl fallback, so the cookie-hint check after a successful edit
+        # raised UnboundLocalError -> logged "Error editing processing message",
+        # sent the error to the user a second time and logged it twice.
+        _gallery_dl_fallback_error = None
+        # Recognised source-side failures (members-only, age gate, extractor
+        # broken, HTTP 4xx, ...) are expected outcomes, not bot bugs: log them
+        # once at WARNING without a traceback (issues #352, #360, #328, #484).
+        _err_category = _classify_ask_error(str(e), url)
+        if _err_category:
+            logger.warning(f"Error retrieving video information for user {user_id} [{_err_category}]: {str(e)}")
+        else:
+            logger.error(f"Error retrieving video information for user {user_id}: {str(e)}")
+            logger.error(f"Full traceback:\n{traceback.format_exc()}")
         # ГЛОБАЛЬНАЯ ЗАЩИТА: messages уже инициализирована в начале функции
         # Если по какой-то причине она не инициализирована, используем safe_get_messages
         if 'messages' not in locals():
@@ -7427,53 +7485,51 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
         )
         
         # Override the generic message with a specific, actionable one when the
-        # yt-dlp error is recognisable (issues #352, #354, #356, #359, #360).
-        # The detailed_error above is still used for the LOG channel; only the
-        # user-facing text changes. Cookie hint keeps appending for cookie-fixable
-        # categories (members/geo/age) via the existing is_cookie_error() check.
-        from CONFIG.errors import classify_yt_dlp_error
-        _err_category = classify_yt_dlp_error(str(e), url)
-        if _err_category == "MEMBERS_ONLY":
-            error_text = safe_get_messages(user_id).ALWAYS_ASK_MEMBERS_ONLY_MSG
-        elif _err_category == "LIVE_ENDED":
-            error_text = safe_get_messages(user_id).ALWAYS_ASK_LIVE_ENDED_MSG
-        elif _err_category == "GEO_RESTRICTED":
-            error_text = safe_get_messages(user_id).ALWAYS_ASK_GEO_RESTRICTED_MSG
-        elif _err_category == "AGE_RESTRICTED":
-            error_text = safe_get_messages(user_id).ALWAYS_ASK_AGE_RESTRICTED_MSG
-        elif _err_category == "HTTP_500":
-            error_text = safe_get_messages(user_id).ALWAYS_ASK_HTTP_500_MSG
-        elif _err_category == "SIGN_IN_REQUIRED":
-            error_text = safe_get_messages(user_id).ALWAYS_ASK_SIGN_IN_REQUIRED_MSG
-        elif _err_category == "YT_RATE_LIMITED":
-            error_text = safe_get_messages(user_id).ALWAYS_ASK_YT_RATE_LIMITED_MSG
-        elif _err_category == "EXTRACTOR_ERROR":
-            error_text = safe_get_messages(user_id).ALWAYS_ASK_EXTRACTOR_ERROR_MSG
-        elif _err_category == "EMPTY_DOWNLOAD":
-            error_text = safe_get_messages(user_id).ALWAYS_ASK_EMPTY_DOWNLOAD_MSG
-        elif _err_category == "VIDEO_UNAVAILABLE":
-            error_text = safe_get_messages(user_id).ALWAYS_ASK_VIDEO_UNAVAILABLE_MSG
-        
+        # error is recognisable (issues #352, #354, #356, #359, #360, #386,
+        # #477, #484, #486). The raw error stays in logs only; the user gets
+        # the localized explanation. A gallery-dl fallback error is classified
+        # too when yt-dlp's own error was not recognised (twitter 'Unavailable').
+        if not _err_category and _gallery_dl_fallback_error:
+            _err_category = _classify_ask_error(_gallery_dl_fallback_error, url)
+        _classified_text = _ask_error_message(user_id, _err_category)
+        if _classified_text:
+            error_text = _classified_text
+        _menu_error_log = safe_get_messages(user_id).ALWAYS_ASK_MENU_ERROR_LOG_MSG.format(url=url, error=detailed_error)
+        # Plain copy for the closures below: the except-variable is unbound at block end
+        _menu_err_str = str(e)
+
+        def _report_menu_error():
+            # Classified failures are source-side outcomes (paywall, age gate,
+            # broken extractor, dead link) and go to the general log channel;
+            # LOG_EXCEPTION stays reserved for unexpected errors.
+            if _err_category:
+                send_to_logger(message, f"[{_err_category}] {_menu_error_log}")
+            else:
+                log_error_to_channel(message, _menu_error_log, url)
+
+        def _send_cookie_hint_if_useful(path_label):
+            from CONFIG.errors import is_cookie_error
+            if _err_category in _ASK_ERROR_NO_COOKIE_HINT:
+                return
+            _combined_errors = f"{_menu_err_str} {_gallery_dl_fallback_error or ''}"
+            if is_cookie_error(_combined_errors):
+                try:
+                    safe_send_message(user_id, safe_get_messages(user_id).SAVE_AS_COOKIE_HINT, reply_parameters=ReplyParameters(message_id=message.id), parse_mode=enums.ParseMode.HTML)
+                    logger.info(f"Sent cookie hint to user {user_id} after cookie-related error ({path_label})")
+                except Exception as _cookie_hint_err:
+                    logger.warning(f"Failed to send cookie hint: {_cookie_hint_err}")
+
         # Try to edit the processing message to show error first
         try:
             if proc_msg:
                 result = app.edit_message_text(chat_id=user_id, message_id=proc_msg.id, text=error_text, parse_mode=enums.ParseMode.HTML)
                 if result is not None:
-                    # Successfully edited the processing message, now log to channel (with full error text)
-                    log_error_to_channel(
-                        message,
-                        safe_get_messages(user_id).ALWAYS_ASK_MENU_ERROR_LOG_MSG.format(url=url, error=detailed_error),
-                        url,
-                    )
-                    # Send cookie hint if this is a cookie/authentication error
-                    from CONFIG.errors import is_cookie_error
-                    _combined_errors = str(e) + " " + (_gallery_dl_fallback_error or "")
-                    if is_cookie_error(_combined_errors):
-                        try:
-                            safe_send_message(user_id, safe_get_messages(user_id).SAVE_AS_COOKIE_HINT, reply_parameters=ReplyParameters(message_id=message.id), parse_mode=enums.ParseMode.HTML)
-                            logger.info(f"Sent cookie hint to user {user_id} after cookie-related error (always_ask_menu)")
-                        except Exception as _cookie_hint_err:
-                            logger.warning(f"Failed to send cookie hint: {_cookie_hint_err}")
+                    # The processing message now shows the error: drop it from
+                    # the per-user cache so it is not deleted later (issue #474).
+                    if get_user_proc_msg(user_id) is proc_msg:
+                        clear_user_proc_msg(user_id)
+                    _report_menu_error()
+                    _send_cookie_hint_if_useful("always_ask_menu")
                     return
         except Exception as e2:
             # MESSAGE_ID_INVALID means the user deleted the processing message
@@ -7484,26 +7540,16 @@ def ask_quality_menu(app, message, url, tags, playlist_start_index=1, cb=None, d
                 logger.debug(f"Processing message {getattr(proc_msg, 'id', '?')} was deleted by user {user_id}; skipping edit (issue #453)")
             else:
                 logger.error(f"Error editing processing message: {e2}")
-        
+
         # If editing failed or no proc_msg, send new message to user
-        # В лог пишем подробную ошибку, чтобы в LOG_EXCEPTION был понятный стек
-        logger.error(f"Always Ask menu error for user {user_id}: {detailed_error}")
+        if _err_category:
+            logger.info(f"Always Ask menu error for user {user_id} [{_err_category}]: {detailed_error}")
+        else:
+            # В лог пишем подробную ошибку, чтобы в LOG_EXCEPTION был понятный стек
+            logger.error(f"Always Ask menu error for user {user_id}: {detailed_error}")
         safe_send_message(user_id, error_text, parse_mode=enums.ParseMode.HTML, message=message)
-        # В канал логирования тоже отправляем полное описание исключения
-        log_error_to_channel(
-            message,
-            safe_get_messages(user_id).ALWAYS_ASK_MENU_ERROR_LOG_MSG.format(url=url, error=detailed_error),
-            url,
-        )
-        # Send cookie hint if this is a cookie/authentication error
-        from CONFIG.errors import is_cookie_error
-        _combined_errors = str(e) + " " + (_gallery_dl_fallback_error if '_gallery_dl_fallback_error' in dir() else "")
-        if is_cookie_error(_combined_errors):
-            try:
-                safe_send_message(user_id, safe_get_messages(user_id).SAVE_AS_COOKIE_HINT, reply_parameters=ReplyParameters(message_id=message.id), parse_mode=enums.ParseMode.HTML)
-                logger.info(f"Sent cookie hint to user {user_id} after cookie-related error (always_ask_menu fallback path)")
-            except Exception as _cookie_hint_err:
-                logger.warning(f"Failed to send cookie hint: {_cookie_hint_err}")
+        _report_menu_error()
+        _send_cookie_hint_if_useful("always_ask_menu fallback path")
         return
 
 def askq_callback_logic(app, callback_query, data, original_message, url, tags_text, available_langs, proc_msg=None):
@@ -7515,7 +7561,7 @@ def askq_callback_logic(app, callback_query, data, original_message, url, tags_t
     if get_link_mode(user_id):
         # Get direct link instead of downloading
         try:
-            callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_GETTING_DIRECT_LINK_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_GETTING_DIRECT_LINK_MSG)
         except Exception:
             pass
         
@@ -7611,19 +7657,13 @@ def askq_callback_logic(app, callback_query, data, original_message, url, tags_t
         pass
     if data == "mp3":
         try:
-            callback_query.answer("🎧 Downloading audio...")
+            safe_callback_answer(callback_query, "🎧 Downloading audio...")
         except Exception:
             pass
         # Extract playlist parameters from the original message
         full_string = original_message.text or original_message.caption or ""
         _, video_start_with, video_end_with, playlist_name, _, _, tag_error = extract_url_range_tags(full_string)
-        # Правильное вычисление video_count для отрицательных индексов
-        if video_start_with < 0 and video_end_with < 0:
-            video_count = abs(video_end_with) - abs(video_start_with) + 1
-        elif video_start_with > video_end_with:
-            video_count = abs(video_start_with - video_end_with) + 1
-        else:
-            video_count = video_end_with - video_start_with + 1
+        video_count = range_count(video_start_with, video_end_with)
         # Delete processing message before starting download
         delete_processing_message(app, user_id, proc_msg)
         # Load trim sections if available
@@ -7633,7 +7673,7 @@ def askq_callback_logic(app, callback_query, data, original_message, url, tags_t
     
     if data == "subs_only":
         try:
-            callback_query.answer("💬 Downloading subtitles only...")
+            safe_callback_answer(callback_query, "💬 Downloading subtitles only...")
         except Exception:
             pass
         
@@ -7672,19 +7712,13 @@ def askq_callback_logic(app, callback_query, data, original_message, url, tags_t
         # Extract playlist parameters from the original message
         full_string = original_message.text or original_message.caption or ""
         _, video_start_with, video_end_with, playlist_name, _, _, tag_error = extract_url_range_tags(full_string)
-        # Правильное вычисление video_count для отрицательных индексов
-        if video_start_with < 0 and video_end_with < 0:
-            video_count = abs(video_end_with) - abs(video_start_with) + 1
-        elif video_start_with > video_end_with:
-            video_count = abs(video_start_with - video_end_with) + 1
-        else:
-            video_count = video_end_with - video_start_with + 1
+        video_count = range_count(video_start_with, video_end_with)
         download_subtitles_only(app, original_message, url, tags, available_langs, playlist_name=playlist_name, video_count=video_count, video_start_with=video_start_with)
         return
     
     if data == "trim":
         try:
-            callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_TRIM_BUTTON_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_TRIM_BUTTON_MSG)
         except Exception:
             pass
         
@@ -7759,7 +7793,7 @@ def askq_callback_logic(app, callback_query, data, original_message, url, tags_t
     # Logic for forming the format with the real height
     if data == "best":
         try:
-            callback_query.answer(safe_get_messages(user_id).ALWAYS_ASK_DOWNLOADING_BEST_QUALITY_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).ALWAYS_ASK_DOWNLOADING_BEST_QUALITY_MSG)
         except Exception:
             pass
         # Use format with AVC codec and MP4 container priority for {safe_get_messages(user_id).ALWAYS_ASK_BEST_BUTTON_MSG} quality
@@ -7780,7 +7814,40 @@ def askq_callback_logic(app, callback_query, data, original_message, url, tags_t
                 info = cached_info
                 logger.info(f"✅ [OPTIMIZATION] Using cached video info for size determination")
             else:
-                info = get_video_formats(url, user_id, cookies_already_checked=True)
+                try:
+                    info = get_video_formats(url, user_id, cookies_already_checked=True)
+                except Exception as meta_e:
+                    # get_video_formats() re-raises unclassified yt-dlp errors (geo
+                    # block after the proxy retry, extractor breakage, ...). Before this
+                    # guard the exception escaped askq_callback_logic and ended as a bare
+                    # [HANDLER-CRASH] with no user reply (DE log audit 2026-11-30: 720p tap on
+                    # a geo-blocked video). Report it the way ask_quality_menu does: localized
+                    # category text for the user, classified note or LOG_EXCEPTION for the log.
+                    meta_error = str(meta_e)
+                    _meta_category = _classify_ask_error(meta_error, url)
+                    if _meta_category:
+                        logger.warning(f"askq quality callback metadata error for user {user_id} [{_meta_category}]: {meta_error}")
+                    else:
+                        logger.error(f"askq quality callback metadata error for user {user_id}: {meta_error}")
+                    _meta_text = _ask_error_message(user_id, _meta_category)
+                    if not _meta_text:
+                        from HELPERS.logger import sanitize_error_message
+                        _meta_text = (
+                            f"{safe_get_messages(user_id).ALWAYS_ASK_ERROR_RETRIEVING_VIDEO_INFO_MSG}\n"
+                            f"<blockquote>{safe_get_messages(user_id).ALWAYS_ASK_ERROR_RETRIEVING_VIDEO_INFO_SHORT_MSG}</blockquote>\n"
+                            f"\n<code>{sanitize_error_message(meta_error)}</code>\n"
+                            f"\n{safe_get_messages(user_id).ALWAYS_ASK_TRY_CLEAN_COMMAND_MSG}"
+                        )
+                    try:
+                        safe_send_message(user_id, _meta_text, parse_mode=enums.ParseMode.HTML, message=original_message)
+                    except Exception as send_e:
+                        logger.warning(f"Failed to send metadata error to user {user_id}: {send_e}")
+                    _meta_log = safe_get_messages(user_id).ALWAYS_ASK_MENU_ERROR_LOG_MSG.format(url=url, error=meta_error)
+                    if _meta_category:
+                        send_to_logger(original_message, f"[{_meta_category}] {_meta_log}")
+                    else:
+                        log_error_to_channel(original_message, _meta_log, url)
+                    return
                 logger.info(f"⚠️ [OPTIMIZATION] Had to fetch video info for size determination")
             formats = info.get('formats', [])
             
@@ -7890,11 +7957,11 @@ def askq_callback_logic(app, callback_query, data, original_message, url, tags_t
             
             quality_key = data
             try:
-                callback_query.answer(f"{safe_get_messages(user_id).ALWAYS_ASK_DOWNLOADING_QUALITY_MSG} {data}...")
+                safe_callback_answer(callback_query, f"{safe_get_messages(user_id).ALWAYS_ASK_DOWNLOADING_QUALITY_MSG} {data}...")
             except Exception:
                 pass
         except ValueError:
-            callback_query.answer("Unknown quality.")
+            safe_callback_answer(callback_query, "Unknown quality.")
             return
     
     # Delete processing message before starting download
@@ -7915,6 +7982,31 @@ def askq_callback_logic(app, callback_query, data, original_message, url, tags_t
     # Load trim sections if available (don't clear yet - will be cleared in down_and_up_with_format)
     download_sections = load_trim_sections(user_id, url, clear_after_use=False)
     down_and_up_with_format(app, original_message, url, fmt, tags_text, quality_key=quality_key, proc_msg=proc_msg, download_sections=download_sections)
+
+def _pinned_playlist_format_is_audio(user_id, url, format_id):
+    """True when a format pinned via askq|other_id|<id> is an audio-only stream.
+
+    Playlist branch of askq_callback used to send every pinned format to
+    down_and_up, whose video_extensions never contain .m4a/.webm/.opus: each
+    entry was downloaded and then discarded as "No video or .part files found"
+    (issue #579; DE 2026-12-01 06:10-06:12 UTC, 9 entries, LOG_EXCEPTION x9).
+    The single-video branch already routes audio_only to down_and_audio via
+    analyze_format_type(); this is the same decision for the playlist branch,
+    taken from the cached ask_formats.json only (no network).
+    """
+    try:
+        if not format_id:
+            return False
+        info = load_ask_info(user_id, url)
+        if not isinstance(info, dict):
+            return False
+        for f in info.get("formats") or []:
+            if isinstance(f, dict) and str(f.get("format_id")) == str(format_id):
+                return analyze_format_type(f) == "audio_only"
+    except Exception as e:
+        logger.warning(f"_pinned_playlist_format_is_audio: check failed for format {format_id}: {e}")
+    return False
+
 
 def analyze_format_type(format_info):
     """
@@ -7988,13 +8080,7 @@ def down_and_up_with_format(app, message, url, fmt, tags_text, quality_key=None,
         log_error_to_channel(message, error_msg, url)
         return
 
-    # Правильное вычисление video_count для отрицательных индексов
-    if video_start_with < 0 and video_end_with < 0:
-        video_count = abs(video_end_with) - abs(video_start_with) + 1
-    elif video_start_with > video_end_with:
-        video_count = abs(video_start_with - video_end_with) + 1
-    else:
-        video_count = video_end_with - video_start_with + 1
+    video_count = range_count(video_start_with, video_end_with)
     
     # Check if there is a link to Tiktok
     is_tiktok = is_tiktok_url(url)
@@ -8186,13 +8272,13 @@ def down_and_up_with_format(app, message, url, fmt, tags_text, quality_key=None,
             "qualities": sorted(list(quality_map.keys()), key=sort_quality_key)
         }
         import json as _json
-        with open(qfile, "w", encoding="utf-8") as f:
-            f.write(_json.dumps(payload, ensure_ascii=False, indent=2))
+        atomic_write_json(qfile, payload, ensure_ascii=False, indent=2)
     except Exception as e:
         logger.warning(f"Failed to save available_qualities.txt: {e}")
 
 # Filter function to check if user is in trim input mode
-def _has_trim_state(flt, client, message) -> bool:
+async def _has_trim_state(flt, client, message) -> bool:
+    # async: a sync filter runs in Client.executor and stalls when handlers saturate it
     try:
         user_id = message.chat.id
         return user_id in trim_input_states

@@ -7,8 +7,10 @@ gallery-dl integration (robust, version-agnostic)
 """
 
 import os
+import re
 import time
 import shutil
+import threading
 import gallery_dl
 import json
 
@@ -21,6 +23,17 @@ from URL_PARSERS.youtube import is_youtube_url
 import subprocess
 import sys
 import tempfile
+
+# Snapshot of gallery-dl's pristine global config, taken before anything mutates it.
+import copy as _copy_mod
+_GDL_DEFAULT_CONFIG = gallery_dl.config._config
+
+
+def _warp_env():
+    """gallery-dl CLI children use the task's WARP tunnel (WARP_PER_TASK);
+    None keeps the inherited environment."""
+    from HELPERS.warp_tunnel import enabled, subprocess_env
+    return subprocess_env() if enabled() else None
 
 
 # ---------- Low-level helpers ----------
@@ -110,15 +123,38 @@ def _add_cookies_to_cmd(cmd: list, url: str, user_id: int) -> list:
 
 def _gdl_set(section: str, key: str, value):
     """
-    Version-agnostic wrapper for gallery_dl.config.set
-    Tries 3-arg signature first, falls back to tuple signature.
+    Version-agnostic wrapper for gallery_dl.config.set.
+    This gallery-dl has set(path, key, value) where path is a *tuple* of section
+    names — a bare string would silently walk the section dict character by
+    character and write nothing. Feed it (section,) explicitly.
+    """
+    gallery_dl.config.set((section,), key, value)
+
+
+_GDL_LOCK = threading.RLock()
+# gallery-dl's config is PROCESS-GLOBAL and _apply_config only sets keys, never clears
+# them: a previous user's cookies / proxy / range would leak into every later
+# in-process call. Every in-process entry point therefore rebuilds the config from
+# scratch under this lock (reset_gallery_dl_config + the job run itself).
+
+
+def reset_gallery_dl_config():
+    """Restore gallery-dl's global config table to its import-time snapshot.
+
+    gallery_dl.config is a module; set/unset/clear operate on its private
+    module-level dict `_config`. Snapshotted here as `_GDL_DEFAULT_CONFIG`
+    right after import, before anything mutates it. Safe to call repeatedly;
+    failures are logged and ignored (a dirty config is still better than a
+    dead /img).
     """
     try:
-        # 3-arg signature (current version)
-        gallery_dl.config.set(section, key, value)
-    except TypeError:
-        # Tuple signature (older versions)
-        gallery_dl.config.set((section, key), value)
+        table = getattr(gallery_dl.config, "_config", None)
+        if not isinstance(table, dict):
+            return
+        table.clear()
+        table.update(_copy_mod.deepcopy(_GDL_DEFAULT_CONFIG))
+    except Exception as e:
+        logger.warning(f"[gallery-dl] config reset failed: {e}")
 
 
 def _apply_config(config: dict, user_id=None):
@@ -131,14 +167,48 @@ def _apply_config(config: dict, user_id=None):
         "output": {"mode": "info"|"download", "directory": "..."}
       }
     """
+    reset_gallery_dl_config()
+    # Direct-host marker: _prepare_user_cookies_and_proxy pins proxy="" for
+    # WARP_DIRECT_HOSTS (vk.com & co); make the whole task bypass the tunnel.
+    try:
+        if config.get("extractor", {}).get("proxy") == "":
+            from HELPERS.warp_tunnel import set_force_direct
+            set_force_direct(True)
+            logger.info("[GALLERY_DL] proxy='' detected: WARP bypassed for this task")
+    except Exception as e:
+        logger.debug(f"force_direct flag not set: {e}")
     for section, opts in config.items():
         if not isinstance(opts, dict):
-            # Rare case: set a whole section value (not typical in gallery-dl)
-            logger.debug(safe_get_messages(user_id).GALLERY_DL_SKIPPING_NON_DICT_CONFIG_MSG.format(section=section, opts=opts))
+            # Top-level scalar such as "base-directory" — a real gallery-dl option
+            # (the JSON configs the CLI path writes use exactly this shape).
+            try:
+                gallery_dl.config.set((), section, opts)
+            except Exception as e:
+                logger.warning(f"[gallery-dl] failed to set top-level {section}: {e}")
             continue
         for key, value in opts.items():
-            logger.info(safe_get_messages(user_id).GALLERY_DL_SETTING_CONFIG_MSG.format(section=section, key=key, value=value))
+            # values may be a proxy URL with credentials or a cookie path: log only the
+            # value type for those; plain numbers/flags (timeouts, retries) stay visible
+            shown = value if isinstance(value, (bool, int, float)) else f"<{type(value).__name__}>"
+            logger.info(safe_get_messages(user_id).GALLERY_DL_SETTING_CONFIG_MSG.format(section=section, key=key, value=shown))
             _gdl_set(section, key, value)
+
+
+
+_SENSITIVE_CONFIG_KEYS = {"proxy", "cookies", "cookie", "authorization", "set-cookie",
+                          "x-api-key", "api_key", "api-key", "token", "access-token",
+                          "refresh-token", "password", "headers"}
+
+
+def _mask_config_for_log(config):
+    """Deep-copied config with credentials (proxy user:pass, cookie paths, auth headers)
+    replaced by <redacted> — the raw dict must never reach the journal."""
+    if isinstance(config, dict):
+        return {k: ("<redacted>" if str(k).lower() in _SENSITIVE_CONFIG_KEYS
+                    else _mask_config_for_log(v)) for k, v in config.items()}
+    if isinstance(config, (list, tuple)):
+        return [_mask_config_for_log(v) for v in config]
+    return config
 
 
 def _prepare_user_cookies_and_proxy(url: str, user_id, use_proxy: bool, config: dict):
@@ -335,6 +405,20 @@ def _prepare_user_cookies_and_proxy(url: str, user_id, use_proxy: bool, config: 
         except Exception as e:
             logger.warning(safe_get_messages(user_id).GALLERY_DL_PROXY_HELPER_FAILED_MSG.format(error=e))
 
+        # WARP direct hosts (e.g. vk.com, which serves "challenge" pages to
+        # Cloudflare WARP egress IPs): pin an empty proxy so the global
+        # gallery-dl WARP hook (config.interpolate) cannot inject the tunnel
+        # proxy for these URLs. An explicit "" disables proxy lookup.
+        try:
+            from urllib.parse import urlparse
+            from HELPERS.warp_tunnel import is_direct_host
+            _host = (urlparse(url).hostname or "").lower()
+            if _host and is_direct_host(_host) and not config['extractor'].get('proxy'):
+                config['extractor']['proxy'] = ""
+                logger.info(f"[GALLERY_DL] Direct host {_host}: WARP proxy disabled")
+        except Exception as e:
+            logger.debug(f"direct-host proxy pin skipped: {e}")
+
     return config
 
 
@@ -418,13 +502,16 @@ def get_image_info(url: str, user_id=None, use_proxy: bool = False):
             "mode": "info",
         },
     }
+    for _sub, _opts in _twitter_cfg_extras(url).items():
+        config["extractor"][_sub] = dict(_opts)
 
     # cookies / proxy
     config = _prepare_user_cookies_and_proxy(url, user_id, use_proxy, config)
 
     try:
-        logger.info(safe_get_messages(user_id).GALLERY_DL_SETTING_CONFIG_MSG2.format(config=config))
-        _apply_config(config, user_id)
+        logger.info(safe_get_messages(user_id).GALLERY_DL_SETTING_CONFIG_MSG2.format(config=_mask_config_for_log(config)))
+        with _GDL_LOCK:
+            _apply_config(config, user_id)
 
         # ---- Strategy A: extractor.find + items() (no downloads) ----
         try:
@@ -470,6 +557,14 @@ def get_image_info(url: str, user_id=None, use_proxy: bool = False):
                     logger.warning(safe_get_messages(user_id).GALLERY_DL_FAILED_SET_COOKIES_ON_EXTRACTOR_MSG.format(error=cookie_e))
 
             logger.info(safe_get_messages(user_id).GALLERY_DL_EXTRACTOR_FOUND_CALLING_ITEMS_MSG)
+            # gallery-dl >=1.32 initializes _retries/_timeout/_proxies lazily in
+            # initialize(); calling items() without it raises AttributeError
+            # ("no attribute '_retries'"). initialize() is idempotent (a no-op
+            # after the first call).
+            try:
+                extractor.initialize()
+            except Exception as init_e:
+                logger.debug(f"extractor.initialize() skipped: {init_e}")
             items_iter = extractor.items()
             info = _first_info_from_items(items_iter, user_id)
             if info:
@@ -510,7 +605,8 @@ def get_image_info(url: str, user_id=None, use_proxy: bool = False):
                             del vk_config_no_cookies['extractor']['cookies']
                         
                         logger.info("[GALLERY_DL] Retrying VK with config without cookies")
-                        _apply_config(vk_config_no_cookies, user_id)
+                        with _GDL_LOCK:
+                            _apply_config(vk_config_no_cookies, user_id)
                         
                         # Try Strategy A again without cookies
                         ex_find = getattr(gallery_dl, "extractor", None)
@@ -519,6 +615,10 @@ def get_image_info(url: str, user_id=None, use_proxy: bool = False):
                             if find_fn:
                                 extractor = find_fn(url)
                                 if extractor:
+                                    try:
+                                        extractor.initialize()
+                                    except Exception:
+                                        pass
                                     items_iter = extractor.items()
                                     info = _first_info_from_items(items_iter, user_id)
                                     if info:
@@ -593,8 +693,9 @@ def download_image(url: str, user_id=None, use_proxy: bool = False, output_dir: 
     config = _prepare_user_cookies_and_proxy(url, user_id, use_proxy, config)
 
     try:
-        logger.info(safe_get_messages(user_id).GALLERY_DL_SETTING_CONFIG_MSG2.format(config=config))
-        _apply_config(config, user_id)
+        logger.info(safe_get_messages(user_id).GALLERY_DL_SETTING_CONFIG_MSG2.format(config=_mask_config_for_log(config)))
+        with _GDL_LOCK:
+            _apply_config(config, user_id)
 
         # Use DownloadJob (CLI-equivalent)
         job_mod = getattr(gallery_dl, "job", None)
@@ -605,8 +706,9 @@ def download_image(url: str, user_id=None, use_proxy: bool = False, output_dir: 
         if DownloadJob is None:
             raise RuntimeError(safe_get_messages(user_id).GALLERY_DL_DOWNLOAD_JOB_NOT_AVAILABLE_MSG)
 
-        job = DownloadJob(url)
-        status = job.run()
+        with _GDL_LOCK:
+            job = DownloadJob(url)
+            status = job.run()
         
         # Convention: 0 = success
         if status == 0:
@@ -755,6 +857,32 @@ def _is_instagram_url(url: str) -> bool:
     return hostname.endswith('.instagram.com') or hostname.endswith('.instagr.am')
 
 
+def _is_twitter_url(url: str) -> bool:
+    """Exact dot-boundary Twitter/X host check (twitter.com, x.com and their
+    www/mobile subdomains); substrings elsewhere in the URL do not match."""
+    try:
+        from urllib.parse import urlparse
+        hostname = (urlparse(url).hostname or '').lower()
+    except Exception:
+        return False
+    if hostname in ('twitter.com', 'x.com', 'mobile.twitter.com'):
+        return True
+    return hostname.endswith('.twitter.com') or hostname.endswith('.x.com')
+
+
+def _twitter_cfg_extras(url: str) -> dict:
+    """gallery-dl extractor.twitter options for Twitter/X URLs.
+
+    ``quoted=True`` makes the twitter extractor descend into quoted tweets:
+    a quote-tweet without its own media would otherwise yield "No results"
+    (media lives only in the quoted tweet), and the /img pipeline would
+    download 0 items. Returned dict is merged into config['extractor'].
+    """
+    if not _is_twitter_url(url):
+        return {}
+    return {'twitter': {'quoted': True}}
+
+
 def get_total_media_count(url: str, user_id=None, use_proxy: bool = False) -> int | None:
     """
     Estimate total media count using gallery-dl extractor to get all media (images + videos).
@@ -766,6 +894,7 @@ def get_total_media_count(url: str, user_id=None, use_proxy: bool = False) -> in
             "retries": 3,
         }
     }
+    cfg["extractor"].update(_twitter_cfg_extras(url))
     cfg = _prepare_user_cookies_and_proxy(url, user_id, use_proxy, cfg)
     try:
         with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
@@ -804,7 +933,7 @@ def get_total_media_count(url: str, user_id=None, use_proxy: bool = False) -> in
             cmd = _add_cookies_to_cmd(cmd, url, user_id)
             logger.info(f"Counting total media via: {' '.join(cmd)}")
             try:
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                result = subprocess.run(cmd, capture_output=True, text=True, env=_warp_env(), timeout=15)
             except subprocess.TimeoutExpired:
                 logger.warning("--simulate timed out after 15s, falling back to --get-urls")
                 return _get_total_media_count_fallback(url, user_id, use_proxy, cfg_path)
@@ -881,7 +1010,7 @@ def _get_total_media_count_fallback(url: str, user_id, use_proxy: bool, cfg_path
         # VK альбомы могут быть большими – увеличим таймаут для VK
         timeout_sec = 30 if is_vk_url else 15
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+            result = subprocess.run(cmd, capture_output=True, text=True, env=_warp_env(), timeout=timeout_sec)
         except subprocess.TimeoutExpired:
             logger.warning(f"--get-urls timed out after {timeout_sec}s")
             # For VK, try without cookies if timeout
@@ -958,7 +1087,7 @@ def _get_instagram_media_count(url: str, user_id, use_proxy: bool, cfg_path: str
             cmd = [sys.executable, "-m", "gallery_dl", "--config", instagram_cfg_path, "--simulate", url]
             logger.info(f"Instagram media count via --simulate: {' '.join(cmd)}")
             
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            result = subprocess.run(cmd, capture_output=True, text=True, env=_warp_env(), timeout=15)
             
             if result.returncode == 0:
                 # Count lines that contain media info
@@ -973,7 +1102,7 @@ def _get_instagram_media_count(url: str, user_id, use_proxy: bool, cfg_path: str
                 cmd = _add_cookies_to_cmd(cmd, url, user_id)
                 logger.info(f"Instagram fallback via --get-urls: {' '.join(cmd)}")
                 
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                result = subprocess.run(cmd, capture_output=True, text=True, env=_warp_env(), timeout=15)
                 if result.returncode == 0:
                     lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
                     media_count = len(lines)
@@ -1027,7 +1156,7 @@ def _try_without_cookies(url: str, cfg_path: str, user_id: int = None) -> int | 
             cmd = [sys.executable, "-m", "gallery_dl", "--config", no_cookies_cfg_path, "--get-urls", url]
             # Don't add cookies - this is the "without cookies" function
             logger.info(f"[VK] Trying without cookies: {' '.join(cmd)}" if is_vk_url else f"Without cookies: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+            result = subprocess.run(cmd, capture_output=True, text=True, env=_warp_env(), timeout=timeout_sec)
             if result.returncode == 0:
                 lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
                 logger.info(f"[VK] Without cookies detected {len(lines)} media items" if is_vk_url else f"Without cookies detected {len(lines)} media items")
@@ -1045,6 +1174,35 @@ def _try_without_cookies(url: str, cfg_path: str, user_id: int = None) -> int | 
         return None
 
 
+def _is_vk_album(url):
+    import re
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(url)
+    host = (parsed.hostname or '').lower()
+    return bool((host in ('vk.com', 'vk.ru') or host.endswith(('.vk.com', '.vk.ru')))
+                and re.fullmatch(r'/album-?\d+_\d+/?', parsed.path))
+
+
+def _disable_vk_album_skip(job, url):
+    # Do not replace configured predicates: disabling the optimization on this
+    # extractor leaves both file/image filters and range ordering untouched.
+    if _is_vk_album(url):
+        extractor = getattr(job, 'extractor', None)
+        if extractor is not None and callable(getattr(extractor, 'skip_files', None)):
+            extractor.skip_files = lambda count: 0
+
+
+def _range_cli_prefix(url):
+    if not _is_vk_album(url):
+        return [sys.executable, '-m', 'gallery_dl']
+    # Isolated subprocess: no mutation of the bot's gallery-dl module or config.
+    code = ("import gallery_dl; from gallery_dl.extractor.vk import VkAlbumExtractor; "
+            "VkAlbumExtractor.skip_files = lambda self, count: 0; "
+            "raise SystemExit(gallery_dl.main())")
+    return [sys.executable, '-c', code]
+
+
 def download_image_range(url: str, range_expr: str, user_id=None, use_proxy: bool = False, output_dir: str = None) -> bool | str:
     """
     Download only a range of items using extractor.range option.
@@ -1055,8 +1213,11 @@ def download_image_range(url: str, range_expr: str, user_id=None, use_proxy: boo
             "timeout": 30,
             "retries": 3,
             "range": range_expr,
+            **({"image-range": range_expr} if _is_vk_album(url) else {}),
         },
     }
+    for _sub, _opts in _twitter_cfg_extras(url).items():
+        config["extractor"][_sub] = dict(_opts)
     # Set output directory if provided
     if output_dir:
         try:
@@ -1066,7 +1227,6 @@ def download_image_range(url: str, range_expr: str, user_id=None, use_proxy: boo
         # Gallery-dl uses 'output' and 'base-directory' keys (not in extractor)
         config["output"] = {"directory": [output_dir]}
         config["base-directory"] = output_dir
-    # Check if this is VK URL - cookies are optional
     is_vk_url = False
     try:
         from urllib.parse import urlparse
@@ -1078,28 +1238,27 @@ def download_image_range(url: str, range_expr: str, user_id=None, use_proxy: boo
     
     config = _prepare_user_cookies_and_proxy(url, user_id, use_proxy, config)
     try:
-        _apply_config(config, user_id)
+        with _GDL_LOCK:
+            _apply_config(config, user_id)
         job_mod = getattr(gallery_dl, "job", None)
         if job_mod is None:
             raise RuntimeError("gallery_dl.job module not found (broken install?)")
         DownloadJob = getattr(job_mod, "DownloadJob", None)
         if DownloadJob is None:
             raise RuntimeError("gallery_dl.job.DownloadJob not available in this build")
-        job = DownloadJob(url)
-        status = job.run()
+        with _GDL_LOCK:
+            job = DownloadJob(url)
+            _disable_vk_album_skip(job, url)
+            status = job.run()
         if status == 0:
             return True
         else:
             # For VK, if failed with cookies, try without cookies
             if is_vk_url and config.get('extractor', {}).get('cookies'):
                 logger.info("[VK] Download failed with cookies, trying without cookies")
-                config_no_cookies = {
-                    "extractor": {
-                        "timeout": 30,
-                        "retries": 3,
-                        "range": range_expr,
-                    },
-                }
+                config_no_cookies = (_copy_mod.deepcopy(config) if _is_vk_album(url) else
+                                     {"extractor": {"timeout": 30, "retries": 3, "range": range_expr}})
+                config_no_cookies.get("extractor", {}).pop("cookies", None)
                 if output_dir:
                     config_no_cookies["output"] = {"directory": [output_dir]}
                     config_no_cookies["base-directory"] = output_dir
@@ -1116,9 +1275,11 @@ def download_image_range(url: str, range_expr: str, user_id=None, use_proxy: boo
                         pass
                 
                 try:
-                    _apply_config(config_no_cookies, user_id)
-                    job_no_cookies = DownloadJob(url)
-                    status_no_cookies = job_no_cookies.run()
+                    with _GDL_LOCK:
+                        _apply_config(config_no_cookies, user_id)
+                        job_no_cookies = DownloadJob(url)
+                        _disable_vk_album_skip(job_no_cookies, url)
+                        status_no_cookies = job_no_cookies.run()
                     if status_no_cookies == 0:
                         logger.info("[VK] Download succeeded without cookies")
                         return True
@@ -1133,13 +1294,9 @@ def download_image_range(url: str, range_expr: str, user_id=None, use_proxy: boo
         if is_vk_url and ('cookies' in error_msg.lower() or 'session' in error_msg.lower() or 'attribute' in error_msg.lower()):
             logger.info("[VK] Error with cookies, trying download without cookies")
             try:
-                config_no_cookies = {
-                    "extractor": {
-                        "timeout": 30,
-                        "retries": 3,
-                        "range": range_expr,
-                    },
-                }
+                config_no_cookies = (_copy_mod.deepcopy(config) if _is_vk_album(url) else
+                                     {"extractor": {"timeout": 30, "retries": 3, "range": range_expr}})
+                config_no_cookies.get("extractor", {}).pop("cookies", None)
                 if output_dir:
                     config_no_cookies["output"] = {"directory": [output_dir]}
                     config_no_cookies["base-directory"] = output_dir
@@ -1155,12 +1312,14 @@ def download_image_range(url: str, range_expr: str, user_id=None, use_proxy: boo
                     except Exception:
                         pass
                 
-                _apply_config(config_no_cookies, user_id)
+                with _GDL_LOCK:
+                    _apply_config(config_no_cookies, user_id)
                 job_mod = getattr(gallery_dl, "job", None)
                 if job_mod:
                     DownloadJob = getattr(job_mod, "DownloadJob", None)
                     if DownloadJob:
                         job_no_cookies = DownloadJob(url)
+                        _disable_vk_album_skip(job_no_cookies, url)
                         status_no_cookies = job_no_cookies.run()
                         if status_no_cookies == 0:
                             logger.info("[VK] Download succeeded without cookies after error")
@@ -1179,12 +1338,84 @@ def download_image_range(url: str, range_expr: str, user_id=None, use_proxy: boo
         return False
 
 
+# ---------- Known gallery-dl failure kinds (issues #486, #473, #480) ----------
+
+# Kinds returned by classify_gallery_dl_failure(); image_cmd maps them to
+# localized, human-readable messages instead of echoing raw gallery-dl stderr.
+GDL_FAILURE_TWITTER_UNAVAILABLE = "twitter_unavailable"
+GDL_FAILURE_UNSPLASH_BLOCKED = "unsplash_blocked"
+GDL_FAILURE_NOT_FOUND = "not_found"
+GDL_FAILURE_RATE_LIMITED = "rate_limited"
+
+# gallery-dl twitter extractor aborts with "'<reason>'" (no-cookie REST endpoint)
+# or "Tweet unavailable ('<reason>')" (detail endpoint). Reasons below mean the
+# tweet/media is deleted, withheld or the author is suspended - permanent state.
+# 'Protected' / 'NsfwLoggedOut' are NOT here: cookies can fix those (auth path).
+_TWITTER_REASON_RE = re.compile(
+    r"\[twitter\]\[error\]\s+(?:tweet unavailable\s*\(\s*)?'([^']+)'",
+    re.IGNORECASE,
+)
+_TWITTER_PERMANENT_REASONS = frozenset({
+    "unavailable", "suspended", "deleted", "withheld", "tombstone",
+})
+
+# gallery-dl NotFoundError / HTTP 404/410 - the resource does not exist anymore.
+# Retrying another range or the Python API fallback can never succeed (#486).
+_NOT_FOUND_MARKERS = (
+    "notfounderror",
+    "404 not found",
+    "410 gone",
+)
+
+_RATE_LIMIT_MARKERS = (
+    "rate limit exceeded",
+    "too many requests",
+    "quota exceeded",
+)
+
+
+def classify_gallery_dl_failure(error_text: str) -> str | None:
+    """Return a GDL_FAILURE_* kind for well-known gallery-dl failures, else None.
+
+    Rate limits are reported separately from permanent unavailability so the
+    user gets "try later" instead of "deleted" (issue #486).
+    """
+    if not error_text:
+        return None
+    lower = error_text.lower()
+
+    if any(marker in lower for marker in _RATE_LIMIT_MARKERS):
+        return GDL_FAILURE_RATE_LIMITED
+
+    match = _TWITTER_REASON_RE.search(error_text)
+    if match and match.group(1).strip().lower() in _TWITTER_PERMANENT_REASONS:
+        return GDL_FAILURE_TWITTER_UNAVAILABLE
+
+    # Issue #473: gallery-dl's unsplash extractor uses the anonymous web API
+    # (unsplash.com/napi/...) and has no client-id/API-key option, so a 401
+    # means Unsplash rejects anonymous requests from this server - neither a
+    # config key nor user cookies are a supported fix.
+    if "[unsplash]" in lower and "401" in lower:
+        return GDL_FAILURE_UNSPLASH_BLOCKED
+
+    if any(marker in lower for marker in _NOT_FOUND_MARKERS):
+        return GDL_FAILURE_NOT_FOUND
+
+    return None
+
+
 def _is_fatal_error(stderr_text: str) -> bool:
     """
     Check if the error is fatal and should stop the download process.
     Returns True if the error indicates that continuing would be pointless.
     """
     stderr_lower = stderr_text.lower()
+
+    # Known permanent/structural failures (deleted tweet, 404, unsplash 401,
+    # rate limit): never retry with the next range or the API fallback,
+    # regardless of the social-media "unknown error" exemption below (#486).
+    if classify_gallery_dl_failure(stderr_text) is not None:
+        return True
     
     # Instagram-specific errors that should be treated as fatal (handle early)
     #  - extractor breakage: KeyError - 'data'
@@ -1445,7 +1676,9 @@ def download_image_range_cli(url: str, range_expr: str, user_id=None, use_proxy:
         logger.error(f"Invalid range expression: '{range_expr}'. Expected 'start-end' or 'start-' format.")
         return False
 
-    cfg = {"extractor": {"timeout": 30, "retries": 3}}
+    cfg: dict = {"extractor": {"timeout": 30, "retries": 3}}
+    for _sub, _opts in _twitter_cfg_extras(url).items():
+        cfg["extractor"][_sub] = dict(_opts)
     # Scope outputs to a specific run directory if provided
     if output_dir:
         try:
@@ -1464,7 +1697,7 @@ def download_image_range_cli(url: str, range_expr: str, user_id=None, use_proxy:
         try:
             # Use module invocation to avoid PATH issues
             logger.info(f"[gallery-dl] cookies for --range {range_expr}: {cfg.get('extractor',{}).get('cookies')}")
-            cmd = [sys.executable, "-m", "gallery_dl", "--config", cfg_path, "--range", range_expr, url]
+            cmd = _range_cli_prefix(url) + ["--config", cfg_path, "--range", range_expr, url]
             
             # Add cookies via CLI for social media sites
             cmd = _add_cookies_to_cmd(cmd, url, user_id)
@@ -1474,7 +1707,7 @@ def download_image_range_cli(url: str, range_expr: str, user_id=None, use_proxy:
                 logger.error(f"Safety check failed for command (missing --range): {cmd_pretty}")
                 return False
             logger.info(f"Downloading range via CLI: {cmd_pretty}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            result = subprocess.run(cmd, capture_output=True, text=True, env=_warp_env(), timeout=600)
             if result.returncode != 0:
                 stderr_text = result.stderr[:400]
                 logger.warning(f"CLI range download failed [{result.returncode}]: {stderr_text}")
@@ -1493,7 +1726,9 @@ def download_image_range_cli(url: str, range_expr: str, user_id=None, use_proxy:
                     logger.info("[VK] CLI download failed with cookies, trying without cookies")
                     try:
                         # Create config without cookies
-                        vk_cfg_no_cookies = {"extractor": {"timeout": 30, "retries": 3}}
+                        vk_cfg_no_cookies = (_copy_mod.deepcopy(cfg) if _is_vk_album(url) else
+                                             {"extractor": {"timeout": 30, "retries": 3}})
+                        vk_cfg_no_cookies.get("extractor", {}).pop("cookies", None)
                         if output_dir:
                             vk_cfg_no_cookies["output"] = {"directory": [output_dir]}
                             vk_cfg_no_cookies["base-directory"] = output_dir
@@ -1517,11 +1752,11 @@ def download_image_range_cli(url: str, range_expr: str, user_id=None, use_proxy:
                             json.dump(vk_cfg_no_cookies, f)
                             vk_cfg_no_cookies_path = f.name
                         try:
-                            vk_cmd = [sys.executable, "-m", "gallery_dl", "--config", vk_cfg_no_cookies_path, "--range", range_expr, url]
+                            vk_cmd = _range_cli_prefix(url) + ["--config", vk_cfg_no_cookies_path, "--range", range_expr, url]
                             # Don't add cookies
                             vk_cmd_pretty = ' '.join(vk_cmd)
                             logger.info(f"[VK] Downloading range via CLI without cookies: {vk_cmd_pretty}")
-                            vk_result = subprocess.run(vk_cmd, capture_output=True, text=True, timeout=600)
+                            vk_result = subprocess.run(vk_cmd, capture_output=True, text=True, env=_warp_env(), timeout=600)
                             if vk_result.returncode == 0:
                                 logger.info("[VK] CLI download succeeded without cookies")
                                 return True

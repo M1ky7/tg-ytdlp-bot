@@ -35,6 +35,23 @@ _active_uploads_lock = threading.Lock()
 # "send_videos returned None" error log and an aborted cache save (issue #331).
 SPLIT_SUCCESS_SENTINEL = object()
 
+# Why the last send_videos() call in this thread returned None (issue #331).
+# Every None-return records a short reason code so the caller can log WHY the
+# upload produced no message (file vanished, FloodWait, user blocked, ...)
+# instead of the bare "send_videos returned None for single video".
+_send_failure = threading.local()
+
+
+def _send_failed(reason):
+    _send_failure.reason = reason
+    logger.warning(f"send_videos: returning None (reason={reason})")
+    return None
+
+
+def get_last_send_failure():
+    """Reason code of the last None returned by send_videos() in this thread."""
+    return getattr(_send_failure, 'reason', None)
+
 _user_blocked_flag = set()
 
 def _timed_upload(upload_fn, timeout=None, dedup_key=None):
@@ -118,6 +135,7 @@ def send_videos(
 
     import re
     import os
+    _send_failure.reason = None
     user_id = message.chat.id
     messages = safe_get_messages(user_id)
     text = message.text or ""
@@ -131,13 +149,13 @@ def send_videos(
         logger.error(f"File not found before sending: {video_abs_path}")
         from HELPERS.logger import send_error_to_user
         send_error_to_user(message, messages.ERROR_SENDING_VIDEO_MSG.format(error=f"File not found: {os.path.basename(video_abs_path)}"))
-        return None
+        return _send_failed("file_not_found_before_send")
     file_size = os.path.getsize(video_abs_path)
     if file_size == 0:
         logger.error(f"File is empty (0 bytes) before sending: {video_abs_path}")
         from HELPERS.logger import send_error_to_user
         send_error_to_user(message, messages.ERROR_SENDING_VIDEO_MSG.format(error=f"File is empty (0 bytes): {os.path.basename(video_abs_path)}"))
-        return None
+        return _send_failed("file_empty_before_send")
     logger.info(f"File validated before sending: {video_abs_path} ({humanbytes(file_size)})")
     
     # --- ASCII-safe hardlink for Pyrogram fallback compatibility ---
@@ -240,7 +258,7 @@ def send_videos(
                             reply_parameters=ReplyParameters(message_id=message.id),
                             message=message
                         )
-                        return None
+                        return _send_failed("split_failed_no_parts")
                     
                     # Send each part separately
                     logger.info(f"Sending {len(part_paths)} parts of split video")
@@ -360,7 +378,7 @@ def send_videos(
                         return SPLIT_SUCCESS_SENTINEL  # Parts were sent separately (issue #331)
                     else:
                         logger.error("Failed to send any parts of split video")
-                        return None
+                        return _send_failed("split_no_part_sent")
         except Exception as size_check_error:
                 logger.warning(f"Error checking/splitting file size: {size_check_error}")
                 # Continue with normal send if splitting fails
@@ -384,6 +402,16 @@ def send_videos(
     # (YouTube videos can be vertical even without /shorts/ in URL)
     try:
         width, height, _ = get_video_info_ffprobe(video_abs_path)
+        # size the video is SHOWN with (rotation metadata, non-square pixels): a phone
+        # clip stored 1920x1080 + rotate=90 is portrait; wrong width/height give a
+        # crooked, mismatched preview
+        try:
+            from HELPERS.frame_grab import video_display_size
+            _dw, _dh = video_display_size(video_abs_path)
+            if _dw > 0 and _dh > 0:
+                width, height = _dw, _dh
+        except Exception:
+            pass
         logger.info(f"Video dimensions from ffprobe: {width}x{height}")
     except Exception as e:
         logger.error(safe_get_messages(user_id).SENDER_FFPROBE_BYPASS_ERROR_MSG.format(video_path=video_abs_path, error=e))
@@ -431,9 +459,10 @@ def send_videos(
                 dur = float(duration_seconds or 0)
             except Exception:
                 dur = 0.0
-            if is_paid:
-                return True
-            return (dur >= 60.0) or (size_mb >= 10.0)
+            # No cover from the service: always take a still from the video. Even short
+            # clips often start on a black frame, so Telegram's own first-frame preview
+            # is not a good substitute.
+            return True
 
         def _gen_thumb(video_path: str) -> str | None:
             try:
@@ -444,12 +473,10 @@ def send_videos(
                 thumb_path = os.path.join(base_dir, base_name + '.__tgthumb.jpg')
                 if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
                     return thumb_path
-                middle_sec = max(1, int(duration) // 2 if isinstance(duration, int) else 1)
-                subprocess.run([
-                    'ffmpeg','-y','-ss', str(middle_sec), '-i', video_abs_path,
-                    '-vframes','1','-vf','scale=320:-1:flags=lanczos,unsharp=3:3:0.5:3:3:0.25', '-q:v', '1', thumb_path
-                ], capture_output=True, text=True, timeout=30)
-                return thumb_path if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0 else None
+                from HELPERS.frame_grab import grab_representative_frame
+                if grab_representative_frame(video_path, duration, thumb_path, 320, 320):
+                    return thumb_path
+                return None
             except Exception:
                 return None
 
@@ -498,9 +525,24 @@ def send_videos(
                 return False
 
         def _resize_to_cover(src_path: str, dest_path: str) -> bool:
-            """Resize for paid media cover (320×320 square)."""
+            """Paid media cover: black bars cropped, aspect ratio kept, up to 1280 px (not a 320 px square)."""
+            import subprocess as _sp
             try:
-                return _thumb_fit_ar(src_path, dest_path, 320, 320)
+                if width and height and int(width) > 0 and int(height) > 0:
+                    from HELPERS.frame_grab import fit_cover_to_aspect
+                    if fit_cover_to_aspect(src_path, dest_path, int(width), int(height), 1280, 1280):
+                        return True
+                filters = []
+                crop_str = _detect_crop(src_path)
+                if crop_str:
+                    filters.append(f'crop={crop_str}')
+                filters.append("scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:flags=lanczos")
+                r = _sp.run(['ffmpeg', '-y', '-i', src_path, '-vf', ','.join(filters),
+                             '-frames:v', '1', '-q:v', '2', dest_path],
+                            capture_output=True, text=True, timeout=30)
+                if r.returncode != 0:
+                    logger.warning(f"_resize_to_cover ffmpeg failed (rc={r.returncode}): {r.stderr[:300]}")
+                return os.path.exists(dest_path) and os.path.getsize(dest_path) > 0
             except Exception:
                 return False
 
@@ -539,11 +581,8 @@ def send_videos(
                 if _should_generate_cover(video_path, duration):
                     try:
                         tmp_frame = os.path.join(base_dir, base_name + '.__frame.jpg')
-                        middle_sec = max(1, int(duration) // 2 if isinstance(duration, int) else 1)
-                        subprocess.run([
-                            'ffmpeg','-y','-ss', str(middle_sec), '-i', video_path,
-                            '-vframes','1','-q:v','1', tmp_frame
-                        ], capture_output=True, text=True, timeout=30)
+                        from HELPERS.frame_grab import grab_representative_frame
+                        grab_representative_frame(video_path, duration, tmp_frame, 1280, 1280)
                         if os.path.exists(tmp_frame) and os.path.getsize(tmp_frame) > 0:
                             if _resize_to_cover(tmp_frame, cover_path):
                                 try:
@@ -652,13 +691,11 @@ def send_videos(
                 except Exception as e:
                     logger.warning(f"_resize_to_thumb_free: AR calc error: {e}")
                 logger.info(f"_resize_to_thumb_free: video={vw}x{vh}, ar={ar:.2f}, target={tw}x{th}, shorts={is_shorts}")
-                # Check if source image already fits within target dims (skip re-encode)
-                img_w, img_h = _get_image_dims(src_path)
-                if img_w > 0 and img_h > 0:
-                    if img_w <= 320 and img_h <= 320 and abs(img_w - tw) <= 4 and abs(img_h - th) <= 4:
-                        import shutil
-                        shutil.copy2(src_path, dest_path)
-                        logger.info(f"_resize_to_thumb_free: source {img_w}x{img_h} matches target {tw}x{th}, skip resize")
+                # Always normalize: a small file can still be PNG or exceed Telegram's byte limit.
+                # cover with exactly the video's aspect ratio (crop / blurred fill, never stretched)
+                if vw > 0 and vh > 0:
+                    from HELPERS.frame_grab import fit_cover_to_aspect
+                    if fit_cover_to_aspect(src_path, dest_path, vw, vh, 320, 320):
                         return True
                 if is_shorts:
                     result = _thumb_crop_center(src_path, dest_path, tw, th)
@@ -666,7 +703,7 @@ def send_videos(
                     result = _thumb_fit_ar(src_path, dest_path, tw, th)
                 if not result:
                     logger.warning(f"_resize_to_thumb_free: _thumb_fit_ar failed for {src_path} -> {dest_path} ({tw}x{th})")
-                return result
+                return bool(result and os.path.getsize(dest_path) < 200_000)
             except Exception as e:
                 logger.warning(f"_resize_to_thumb_free: unexpected error: {e}")
                 return False
@@ -701,9 +738,7 @@ def send_videos(
                     if _resize_to_thumb_free(thumb_file_path, cover_path):
                         logger.info(f"Using passed-in thumbnail for free cover: {thumb_file_path}")
                         return cover_path
-                    # If resize failed, return thumb_file_path as-is
-                    logger.info(f"Returning passed-in thumbnail directly (resize skipped): {thumb_file_path}")
-                    return thumb_file_path
+                    logger.warning("Could not normalize the thumbnail; trying a video frame instead")
                 # 3) Last resort: extract frame from video (only for large/long videos)
                 if _should_generate_cover(video_path, duration):
                     return _gen_thumb(video_path)
@@ -730,7 +765,7 @@ def send_videos(
             skip ffmpeg-generated frames — Telegram handles those itself.
             For large videos: use any available thumbnail.
             """
-            small = _is_small_video()
+            small = False  # a still from the video beats Telegram's (often black) first frame
             # 1) Try generated cover (external download → thumb_file_path → ffmpeg frame)
             try:
                 gen = _gen_free_cover(video_abs_path)
@@ -743,14 +778,7 @@ def send_videos(
                         return gen
             except Exception as thumb_error:
                 logger.warning(f"Error generating thumbnail: {thumb_error}")
-            # 2) Fallback to thumb_file_path passed from down_and_up
-            if thumb_file_path and os.path.exists(thumb_file_path) and os.path.getsize(thumb_file_path) > 0:
-                # For small videos: skip if it looks like an ffmpeg-generated thumbnail
-                if small and ('__tgthumb' in thumb_file_path or 'default_thumb' in thumb_file_path):
-                    logger.info(f"Skipping generated thumbnail for small video: {thumb_file_path}")
-                else:
-                    logger.info(f"Using passed-in thumbnail (thumb_file_path): {thumb_file_path}")
-                    return thumb_file_path
+            # Never send the original thumbnail unvalidated after normalization failed.
             if not small:
                 logger.warning("No thumbnail available for large video (both generated and passed-in are missing/empty)")
             else:
@@ -778,7 +806,8 @@ def send_videos(
                 try:
                     # Пробиваем метаданные и добавляем корректный cover и параметры
                     try:
-                        v_w, v_h, v_dur = get_video_info_ffprobe(video_abs_path)
+                        _, _, v_dur = get_video_info_ffprobe(video_abs_path)
+                        v_w, v_h = width, height
                     except Exception:
                         v_w, v_h, v_dur = width, height, duration
                     # duration для paid должен быть float и >0
@@ -857,7 +886,8 @@ def send_videos(
                     _stop_upload_logging(user_id, msg_id)
             # Для бесплатных тоже удерживаем правильные метаданные
             try:
-                v_w2, v_h2, v_dur2 = get_video_info_ffprobe(video_abs_path)
+                _, _, v_dur2 = get_video_info_ffprobe(video_abs_path)
+                v_w2, v_h2 = width, height
             except Exception:
                 v_w2, v_h2, v_dur2 = width, height, duration
             # Final check for thumbnail before sending
@@ -907,13 +937,9 @@ def send_videos(
             try:
                 if not local_thumb or not os.path.exists(local_thumb):
                     local_thumb = os.path.join(os.path.dirname(video_abs_path), os.path.splitext(os.path.basename(video_abs_path))[0] + ".jpg")
-                    import subprocess
                     try:
-                        middle_sec = max(1, int(duration) // 2 if isinstance(duration, int) else 1)
-                        subprocess.run([
-                            'ffmpeg','-y','-ss', str(middle_sec), '-i', video_abs_path,
-                            '-vframes','1','-vf','scale=320:-1:flags=lanczos,unsharp=3:3:0.5:3:3:0.25', '-q:v', '1', local_thumb
-                        ], capture_output=True, text=True, timeout=30)
+                        from HELPERS.frame_grab import grab_representative_frame
+                        grab_representative_frame(video_abs_path, duration, local_thumb, 320, 320)
                         if not os.path.exists(local_thumb):
                             local_thumb = None
                     except Exception:
@@ -935,7 +961,8 @@ def send_videos(
             if effective_paid:
                 try:
                     try:
-                        v_w, v_h, v_dur = get_video_info_ffprobe(video_abs_path)
+                        _, _, v_dur = get_video_info_ffprobe(video_abs_path)
+                        v_w, v_h = width, height
                     except Exception:
                         v_w, v_h, v_dur = width, height, duration
                     # duration для paid должен быть float и >0
@@ -1060,7 +1087,7 @@ def send_videos(
                             logger.error(f"Video file vanished before upload (race): {video_abs_path}")
                             from HELPERS.logger import send_error_to_user
                             send_error_to_user(message, safe_get_messages(user_id).VIDEO_FILE_NOT_FOUND_MSG.format(filename=os.path.basename(video_abs_path)))
-                            return None
+                            return _send_failed("file_vanished_before_upload")
                         video_msg = _try_send_video(cap)
                         break
                     except PaidMediaSendError as e:
@@ -1075,13 +1102,13 @@ def send_videos(
                         safe_send_message(user_id,
                             safe_get_messages(user_id).UPLOAD_ALREADY_IN_PROGRESS_MSG,
                             parse_mode=enums.ParseMode.HTML, message=message)
-                        return None
+                        return _send_failed("upload_already_in_progress")
                     except Exception as e:
                         error_str = str(e)
                         if isinstance(e, UserIsBlocked) or "USER_IS_BLOCKED" in error_str:
                             logger.warning(f"User {user_id} has blocked the bot, aborting send")
                             mark_user_blocked(user_id)
-                            return None
+                            return _send_failed("user_blocked_bot")
 
                         if "No such file or directory" in error_str and ("__tgthumb" in error_str or "thumb" in error_str.lower()):
                             logger.warning(f"Thumbnail file error, trying as document: {e}")
@@ -1093,7 +1120,7 @@ def send_videos(
                                 logger.error(f"Failed to decode: file no longer exists on disk: {video_abs_path}")
                                 from HELPERS.logger import send_error_to_user
                                 send_error_to_user(message, safe_get_messages(user_id).VIDEO_FILE_NOT_FOUND_MSG.format(filename=os.path.basename(video_abs_path)))
-                                return None
+                                return _send_failed("file_vanished_failed_to_decode")
                             logger.warning(f"Failed to decode error, trying as document: {e}")
                             video_msg = _fallback_send_document(cap)
                             break
@@ -1143,7 +1170,7 @@ def send_videos(
                                         parse_mode=enums.ParseMode.HTML)
                                 except Exception:
                                     pass
-                                return None
+                                return _send_failed("telegram_flood_wait")
 
                         if "Request timed out" in error_str or isinstance(e, TimeoutError):
                             attempts_left -= 1
@@ -1159,12 +1186,12 @@ def send_videos(
             safe_send_message(user_id,
                 safe_get_messages(user_id).UPLOAD_ALREADY_IN_PROGRESS_MSG,
                 parse_mode=enums.ParseMode.HTML, message=message)
-            return None
+            return _send_failed("upload_already_in_progress")
         except Exception as e:
             if isinstance(e, UserIsBlocked) or "USER_IS_BLOCKED" in str(e):
                 logger.warning(f"User {user_id} has blocked the bot, aborting send (outer handler)")
                 mark_user_blocked(user_id)
-                return None
+                return _send_failed("user_blocked_bot")
             if "MEDIA_CAPTION_TOO_LONG" in str(e):
                 logger.info(safe_get_messages(user_id).SENDER_CAPTION_TOO_LONG_MSG)
                 # If the caption is too long, try sending only with the main information
@@ -1196,7 +1223,7 @@ def send_videos(
                                 if isinstance(e2, UserIsBlocked) or "USER_IS_BLOCKED" in error_str2:
                                     logger.warning(f"User {user_id} has blocked the bot, aborting send (minimal cap)")
                                     mark_user_blocked(user_id)
-                                    return None
+                                    return _send_failed("user_blocked_bot")
 
                                 if "No such file or directory" in error_str2 and ("__tgthumb" in error_str2 or "thumb" in error_str2.lower()):
                                     logger.warning(f"Thumbnail file error with minimal caption, retrying without thumbnail: {e2}")
@@ -1208,7 +1235,7 @@ def send_videos(
                                         logger.error(f"Failed to decode (minimal cap): file no longer exists on disk: {video_abs_path}")
                                         from HELPERS.logger import send_error_to_user
                                         send_error_to_user(message, safe_get_messages(user_id).VIDEO_FILE_NOT_FOUND_MSG.format(filename=os.path.basename(video_abs_path)))
-                                        return None
+                                        return _send_failed("file_vanished_failed_to_decode")
                                     logger.warning(f"Failed to decode error with minimal caption, trying as document: {e2}")
                                     video_msg = _fallback_send_document(minimal_cap)
                                     break
@@ -1265,7 +1292,7 @@ def send_videos(
                         if isinstance(e3, UserIsBlocked) or "USER_IS_BLOCKED" in error_str3:
                             logger.warning(f"User {user_id} has blocked the bot, aborting send (empty cap)")
                             mark_user_blocked(user_id)
-                            return None
+                            return _send_failed("user_blocked_bot")
                         # Handle thumbnail file errors
                         if "No such file or directory" in error_str3 and ("__tgthumb" in error_str3 or "thumb" in error_str3.lower()):
                             logger.warning(f"Thumbnail file error, trying as document: {e3}")
@@ -1274,7 +1301,7 @@ def send_videos(
                         elif "Failed to decode" in error_str3:
                             if not os.path.exists(video_abs_path):
                                 logger.error(f"Failed to decode (empty cap): file no longer exists on disk: {video_abs_path}")
-                                return None
+                                return _send_failed("file_vanished_failed_to_decode")
                             logger.warning(f"Failed to decode error, trying as document: {e3}")
                             video_msg = _fallback_send_document("")
                         elif "Request timed out" in error_str3 or isinstance(e3, TimeoutError):
@@ -1286,7 +1313,7 @@ def send_videos(
                 if isinstance(e, UserIsBlocked) or "USER_IS_BLOCKED" in error_str:
                     logger.warning(f"User {user_id} has blocked the bot, aborting send (else branch)")
                     mark_user_blocked(user_id)
-                    return None
+                    return _send_failed("user_blocked_bot")
                 # Handle thumbnail file errors
                 if "No such file or directory" in error_str and ("__tgthumb" in error_str or "thumb" in error_str.lower()):
                     logger.warning(f"Thumbnail file error in main handler, trying as document: {e}")
@@ -1301,7 +1328,11 @@ def send_videos(
                 elif "Failed to decode" in error_str:
                     if not os.path.exists(video_abs_path):
                         logger.error(f"Failed to decode (else branch): file no longer exists on disk: {video_abs_path}")
-                        return None
+                        # Same UX as the two sibling branches above: tell the user
+                        # explicitly instead of returning None silently (DE 05.12.2026 01:05 UTC).
+                        from HELPERS.logger import send_error_to_user
+                        send_error_to_user(message, safe_get_messages(user_id).VIDEO_FILE_NOT_FOUND_MSG.format(filename=os.path.basename(video_abs_path)))
+                        return _send_failed("file_vanished_failed_to_decode")
                     logger.warning(f"Failed to decode error in main handler, trying as document: {e}")
                     try:
                         video_msg = _fallback_send_document(cap if 'cap' in locals() else "")
@@ -1343,6 +1374,8 @@ def send_videos(
                 # not alarm the user or pollute the LOG_EXCEPTION channel:
                 # log a warning and continue the workflow (issue #447).
                 logger.warning(safe_get_messages(user_id).SENDER_ERROR_SENDING_FULL_DESCRIPTION_FILE_MSG.format(error=e))
+        if not video_msg:
+            return _send_failed("telegram_returned_no_message")
         return video_msg
     finally:
         # Remove ASCII-safe hardlink if it was created

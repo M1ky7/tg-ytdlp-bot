@@ -1,3 +1,5 @@
+from HELPERS.cookie_file import validated_cookie_options
+from HELPERS.ytdlp_errors import should_abort_retries
 # Live Stream Downloader
 # Downloads live streams in chunks by size and sends them immediately
 
@@ -15,6 +17,7 @@ from DOWN_AND_UP.down_and_up import _save_video_cache_with_logging
 from COMMANDS.split_sizer import get_user_split_size
 from HELPERS.download_status import register_download_cancel_event, unregister_download_cancel_event
 from pyrogram.errors import FloodWait
+from pyrogram import enums
 from HELPERS.app_instance import get_app
 
 app = get_app()
@@ -153,20 +156,18 @@ def download_live_stream_chunked(
         }
         
         # Add user's custom yt-dlp arguments from /args command
-        from COMMANDS.args_cmd import get_user_ytdlp_args, log_ytdlp_options
+        from COMMANDS.args_cmd import get_user_ytdlp_args, log_ytdlp_options, merge_user_ytdlp_args
         user_args = get_user_ytdlp_args(user_id, url)
         if user_args:
             # Update base_opts with user args, but preserve live stream specific settings
             # Don't override critical live stream options
             preserved_keys = {
                 'live_from_start', 'concurrent_fragment_downloads', 'retries', 
-                'fragment_retries', 'retry_sleep', 'continue_dl', 'noverwrites',
+                'fragment_retries', 'retry_sleep', 'continuedl', 'noverwrites',
                 'hls_prefer_ffmpeg', 'hls_use_mpegts', 'downloader', 'downloader_args'
             }
-            for key, value in user_args.items():
-                if key not in preserved_keys:
-                    base_opts[key] = value
-                    logger.info(f"Applied user arg for live stream: {key} = {value}")
+            merge_user_ytdlp_args(base_opts, user_args, skip=preserved_keys)
+            logger.info(f"Applied user args for live stream: {sorted(k for k in user_args if k not in preserved_keys)}")
         
         # Apply format_override if provided (from always_ask_menu or /format)
         if format_override:
@@ -253,6 +254,13 @@ def download_live_stream_chunked(
         did_live_from_start_retry = False
         accumulated_duration = 0  # Track total duration downloaded
         chunk_idx = 0
+        # Consecutive failed chunk attempts. Once at least one chunk was sent,
+        # every error just moves on to the next chunk, so a source that keeps
+        # failing with a message we do not classify (ended broadcast, dead CDN)
+        # must not spin the loop forever (issue #562 recurrence, DE 08.12.2026:
+        # 3283 attempts in one hour).
+        consecutive_chunk_failures = 0
+        MAX_CONSECUTIVE_CHUNK_FAILURES = 5
         # Для защиты от дубликатов запоминаем параметры последнего реально отправленного куска
         last_sent_duration = None
         last_sent_size = None
@@ -345,8 +353,9 @@ def download_live_stream_chunked(
                         logger.error(f"Error updating progress: {e}")
                     break
                 
-                with yt_dlp.YoutubeDL(chunk_opts) as ydl:
+                with yt_dlp.YoutubeDL(validated_cookie_options(chunk_opts)) as ydl:
                     ydl.download([url])
+                consecutive_chunk_failures = 0
                 
                 # Check if file was created (might have different extension)
                 if not os.path.exists(chunk_file):
@@ -429,7 +438,7 @@ def download_live_stream_chunked(
                             chunk_file,
                             chunk_size_bytes,
                             max_chunk_size,
-                            int(duration) if duration else int(accumulated_duration) or 0,
+                            duration or accumulated_duration or 0,
                             user_id
                         )
                         part_captions = split_result.get("video") or []
@@ -437,10 +446,12 @@ def download_live_stream_chunked(
                         
                         # Отправляем каждую часть по очереди и сразу удаляем
                         sent_any = False
+                        all_sent = bool(part_paths)
                         for i, part_path in enumerate(part_paths):
                             if not os.path.exists(part_path):
                                 logger.warning(f"Split part not found: {part_path}")
-                                continue
+                                all_sent = False
+                                break
                             
                             # Получаем длительность части
                             try:
@@ -490,6 +501,8 @@ def download_live_stream_chunked(
                                     logger.error(f"Error forwarding split part {part_label} to log channel: {e}")
                             else:
                                 logger.warning(f"Failed to send split part {part_label}")
+                                all_sent = False
+                                break
                             
                             # Удаляем часть после отправки
                             try:
@@ -498,6 +511,10 @@ def download_live_stream_chunked(
                             except Exception as e:
                                 logger.error(f"Error cleaning up split part file: {e}")
                         
+                        if not all_sent:
+                            logger.error(f"Not all split parts were sent for chunk {chunk_idx}; stopping without caching incomplete output")
+                            return False
+
                         # Удаляем исходный крупный файл
                         try:
                             if os.path.exists(chunk_file):
@@ -526,7 +543,8 @@ def download_live_stream_chunked(
                             return successful_chunks > 0
                     except Exception as e:
                         logger.error(f"Error while additional splitting oversized chunk {chunk_idx}: {e}")
-                        # Если доп. сплит сломался, продолжаем обычную логику ниже (попробуем отправить как есть)
+                        # Do not send or cache an incomplete or oversized chunk.
+                        return False
                 
                 # --- REGULAR SEND PATH ---
                 # Пропускаем обычную отправку, если кусок уже был разрезан и отправлен по частям
@@ -737,12 +755,43 @@ def download_live_stream_chunked(
                     "HTTP Error 404",
                     "unable to download video data",
                     "no video formats found",
-                    "requested format is not available"
+                    "requested format is not available",
+                    "broadcast no longer exists",
+                    "broadcast is no longer available",
+                    "-start is passed, but"
                 ]
                 
+                # "--live-from-start is passed, but there are no formats that can
+                # be downloaded from the start" means the stream is live but cannot
+                # be fetched from its beginning. The first time, let the dedicated
+                # --no-live-from-start retry below handle it; only a repeat after
+                # that retry is terminal (issue #562 retry storm stays bounded).
+                live_from_start_retry_pending = (
+                    isinstance(e, yt_dlp.utils.DownloadError)
+                    and "--live-from-start is passed, but there are no formats that can be downloaded from the start" in error_text
+                    and not did_live_from_start_retry
+                )
+
+                # A repeat of the "no formats ... from the start" error AFTER the
+                # dedicated --no-live-from-start retry is terminal (DE 08.12.2026
+                # 19:03-20:05 UTC: an already-ended x.com broadcast raised this
+                # outer error on every chunk; the real cause "broadcast is no
+                # longer available" was only in the chained exception, so neither
+                # the keyword list nor should_abort_retries() saw it and the loop
+                # re-ran yt-dlp ~1/s for 4 hours holding the handler slot).
+                live_from_start_retry_spent = (
+                    isinstance(e, yt_dlp.utils.DownloadError)
+                    and did_live_from_start_retry
+                    and not live_from_start_retry_pending
+                    and "--live-from-start is passed, but there are no formats that can be downloaded from the start" in error_text
+                )
+
                 is_stream_ended = False
-                if isinstance(e, yt_dlp.utils.DownloadError):
+                if isinstance(e, yt_dlp.utils.DownloadError) and not live_from_start_retry_pending:
                     error_lower = error_text.lower()
+                    if live_from_start_retry_spent:
+                        is_stream_ended = True
+                        logger.info(f"Stream ended detected (--live-from-start retry already spent): {error_text[:200]}")
                     for keyword in stream_ended_keywords:
                         if keyword.lower() in error_lower:
                             is_stream_ended = True
@@ -786,8 +835,9 @@ def download_live_stream_chunked(
                     chunk_opts['live_from_start'] = False
                     # Retry the download for this chunk
                     try:
-                        with yt_dlp.YoutubeDL(chunk_opts) as ydl:
+                        with yt_dlp.YoutubeDL(validated_cookie_options(chunk_opts)) as ydl:
                             ydl.download([url])
+                        consecutive_chunk_failures = 0
                         # Continue with the rest of the chunk processing (checking file, sending, etc.)
                         # We'll need to duplicate the logic here or extract it to a function
                         # For now, let's continue normally and let the retry succeed
@@ -899,6 +949,10 @@ def download_live_stream_chunked(
                         continue
                     except Exception as retry_e:
                         logger.error(f"Retry with --no-live-from-start also failed for chunk {chunk_idx}: {retry_e}")
+                        consecutive_chunk_failures += 1
+                        if successful_chunks > 0 and consecutive_chunk_failures >= MAX_CONSECUTIVE_CHUNK_FAILURES:
+                            logger.warning(f"Live stream: {consecutive_chunk_failures} consecutive chunk failures after {successful_chunks} sent chunks, assuming the stream has ended")
+                            break
                         # Continue with next chunk
                         continue
                 
@@ -908,6 +962,14 @@ def download_live_stream_chunked(
                 # If we've sent at least one chunk successfully, continue
                 # Otherwise, stop to avoid infinite loop
                 if successful_chunks == 0:
+                    # A deterministic yt-dlp failure (removed/private/rate-limited/
+                    # 4xx) cannot be fixed by the caller's cookie rotation: surface the
+                    # original error so the shared classifier stops the retries and the
+                    # user gets the localized reason instead of a generic "produced no
+                    # result" (DE 04.12.2026: 9 yt-dlp runs + 7 cookie sources per request).
+                    if isinstance(e, yt_dlp.utils.DownloadError) and should_abort_retries(str(e)):
+                        logger.warning(f"Live stream first chunk failed with a terminal error, not retrying: {str(e)[:200]}")
+                        raise
                     logger.error(f"No successful chunks yet, stopping after error")
                     # Перед выходом пробуем сохранить то, что уже есть, в кэш
                     try:
@@ -920,12 +982,19 @@ def download_live_stream_chunked(
                     except Exception as e2:
                         logger.error(f"Error saving live stream cache on first-chunk error: {e2}")
                     break
+                consecutive_chunk_failures += 1
+                if consecutive_chunk_failures >= MAX_CONSECUTIVE_CHUNK_FAILURES:
+                    logger.warning(f"Live stream: {consecutive_chunk_failures} consecutive chunk failures after {successful_chunks} sent chunks, assuming the stream has ended")
+                    break
+                # Back off instead of a hot retry loop (one attempt per second
+                # flooded the journal and the user's progress message).
+                time.sleep(min(2 ** consecutive_chunk_failures, 30))
                 # Continue with next chunk
                 continue
             
             # Check if we've reached max duration
             elapsed_time = time.time() - start_time
-            if elapsed_time >= max_duration:
+            if max_duration is not None and elapsed_time >= max_duration:
                 logger.info(f"Reached max duration limit ({max_duration}s), stopping")
                 break
         
@@ -957,6 +1026,14 @@ def download_live_stream_chunked(
         logger.info(f"Live stream download completed: {successful_chunks} chunks downloaded, total duration: {accumulated_duration}s")
         return successful_chunks > 0
         
+    except yt_dlp.utils.DownloadError as e:
+        # Terminal first-chunk failure re-raised by the chunk loop: let it
+        # through so the caller's shared classifier handles retries and the
+        # localized user message.
+        if should_abort_retries(str(e)):
+            raise
+        logger.error(f"Error in download_live_stream_chunked: {e}")
+        return False
     except Exception as e:
         logger.error(f"Error in download_live_stream_chunked: {e}")
         import traceback

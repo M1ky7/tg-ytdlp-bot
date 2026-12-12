@@ -2,14 +2,15 @@
 
 # Checking Actions
 # Text Message Handler for General Commands
+from HELPERS.safe_messeger import safe_callback_answer
 from HELPERS.app_instance import get_app
-from HELPERS.decorators import reply_with_keyboard, background_handler
+from HELPERS.decorators import reply_with_keyboard, background_handler, message_has_url
 from HELPERS.limitter import is_user_in_channel, check_user, is_user_allowed
 from HELPERS.logger import send_to_all, send_to_logger, send_to_user
 from CONFIG.logger_msg import LoggerMsg, get_logger_msg
 from CONFIG.messages import Messages, safe_get_messages
 from HELPERS.caption import caption_editor
-from HELPERS.filesystem_hlp import remove_media
+from HELPERS.filesystem_hlp import remove_media, is_directory_protected
 from COMMANDS.cookies_cmd import save_as_cookie_file, download_cookie, checking_cookie_file, cookies_from_browser
 from COMMANDS.subtitles_cmd import subs_command, clear_subs_check_cache
 from COMMANDS.other_handlers import audio_command_handler, playlist_command
@@ -94,9 +95,42 @@ def is_command_separated(text: str, command: str) -> bool:
     
     return True
 
+def _distractor_is_heavy(message):
+    """Links and the few commands that reach the network go to the download pool;
+    /clean, /help, menus and the keyboard buttons are answered at once."""
+    if message_has_url(message):
+        return True
+    text = (getattr(message, "text", None) or "").strip()
+    command, _, rest = text.partition(" ")
+    command = command.split("@", 1)[0].lower()
+    if command == Config.DOWNLOAD_COOKIE_COMMAND:
+        return bool(rest.strip())  # /cookie <service> downloads; bare /cookie shows a menu
+    heavy_commands = (Config.CHECK_COOKIE_COMMAND, Config.BROADCAST_MESSAGE, Config.RELOAD_CACHE_COMMAND)
+    return command in heavy_commands or text == "✅"  # ✅ = /check_cookie
+
+
+def _is_downloadable_manifest(url: str) -> bool:
+    """True for a playlist manifest yt-dlp can download as one video.
+
+    Raw CDN rejection (issue #388) must not fire on HLS/DASH *playlists*
+    (.m3u8/.mpd, optionally with query params): those are a single video for
+    yt-dlp+ffmpeg — e.g. a signed Vidio DASH manifest with hdnts=exp~acl~hmac
+    params. Only media segments/fragments and thumbnails stay rejected.
+    """
+    try:
+        path = (urlparse(url).path or "").lower()
+        clean = path.rstrip('/')
+        for ext in ('.m3u8', '.mpd'):
+            if clean.endswith(ext):
+                return True
+        return False
+    except Exception:
+        return False
+
+
 @app.on_message(filters.text & filters.private)
 @reply_with_keyboard
-@background_handler(label="url_distractor")
+@background_handler(label="url_distractor", heavy_if=_distractor_is_heavy)
 def url_distractor(app, message):
     # Явно импортируем re в начале функции для избежания UnboundLocalError
     import re
@@ -287,7 +321,7 @@ def url_distractor(app, message):
             user_dir = f'./users/{str(fake_msg.chat.id)}'
             if not os.path.exists(user_dir):
                 send_to_all(fake_msg, safe_get_messages(user_id).URL_EXTRACTOR_NO_FILES_TO_REMOVE_MSG)
-                clear_subs_check_cache()
+                clear_subs_check_cache(user_id)
                 return
 
             removed_items = []
@@ -297,6 +331,13 @@ def url_distractor(app, message):
             def scan_and_remove_recursive_emoji(path, prefix=""):
                 """Recursively scan and remove files/folders, building a detailed structure list (emoji version)"""
                 items = []
+                # Cancellation is cooperative: a short sleep does not mean the worker
+                # has finished. Keep active download files and their ancestor folders
+                # until the worker releases its directory registration (#385/#451).
+                protected_path = path if os.path.isdir(path) else os.path.dirname(path)
+                if is_directory_protected(protected_path):
+                    logger.info(f"Skipping /clean removal of active download path: {path}")
+                    return items
                 try:
                     if os.path.isfile(path):
                         if os.path.basename(path) not in ["keyboard.txt", "tags.txt", "logs.txt", "lang.txt"]:
@@ -315,6 +356,9 @@ def url_distractor(app, message):
                             logger.error(get_logger_msg().URL_EXTRACTOR_ERROR_SCANNING_DIRECTORY_LOG_MSG.format(path=path, e=e))
                         
                         # Then remove the directory itself
+                        if is_directory_protected(path):
+                            logger.info(f"Skipping /clean rmtree of newly active download path: {path}")
+                            return items
                         shutil.rmtree(path)
                         items.append(f"{prefix}📁 {os.path.basename(path)}/")
                         items.extend(dir_items)
@@ -343,7 +387,7 @@ def url_distractor(app, message):
             else:
                 send_to_all(fake_msg, safe_get_messages(user_id).URL_EXTRACTOR_NO_FILES_TO_REMOVE_MSG)
             
-            clear_subs_check_cache()
+            clear_subs_check_cache(user_id)
             logger.info(get_logger_msg().EMOJI_CLEAN_COMPLETED_LOG_MSG.format(user_id=user_id))
             return
         elif mapped == Config.DOWNLOAD_COOKIE_COMMAND:
@@ -390,8 +434,7 @@ def url_distractor(app, message):
             from COMMANDS.proxy_cmd import proxy_command
             return proxy_command(app, fake_msg)
         elif mapped == Config.CHECK_COOKIE_COMMAND:
-            from COMMANDS.cookies_cmd import check_cookie_command
-            return check_cookie_command(app, fake_msg)
+            return checking_cookie_file(app, fake_msg)
         elif mapped == Config.IMG_COMMAND:
             from COMMANDS.image_cmd import image_command
             return image_command(app, fake_msg)
@@ -571,7 +614,7 @@ def url_distractor(app, message):
         return
         
     # /Keyboard Command
-    if text == Config.KEYBOARD_COMMAND:
+    if text == Config.KEYBOARD_COMMAND or text.startswith(Config.KEYBOARD_COMMAND + " "):
         # Ensure message has command attribute
         if not hasattr(message, 'command') or message.command is None:
             # Parse command from text
@@ -778,10 +821,7 @@ def url_distractor(app, message):
             )
             
             # Show custom cookie hint
-            try:
-                app.answer_callback_query(fake_callback.id)
-            except Exception:
-                pass
+            # Искусственное сообщение не имеет callback id для ответа.
             keyboard = InlineKeyboardMarkup([
                 [InlineKeyboardButton(safe_get_messages(user_id).URL_EXTRACTOR_SAVE_AS_COOKIE_HINT_CLOSE_BUTTON_MSG, callback_data="save_as_cookie_hint|close")]
             ])
@@ -900,7 +940,7 @@ def url_distractor(app, message):
             remove_media(message, only=["subs.txt"])
             send_to_all(message, safe_get_messages(user_id).URL_EXTRACTOR_CLEAN_SUBS_SETTINGS_REMOVED_MSG)
             from COMMANDS.subtitles_cmd import clear_subs_check_cache
-            clear_subs_check_cache()
+            clear_subs_check_cache(user_id)
             return
         elif clean_args == "keyboard":
             remove_media(message, only=["keyboard.txt"])
@@ -930,7 +970,7 @@ def url_distractor(app, message):
             if not os.path.exists(user_dir):
                 send_to_all(message, safe_get_messages(user_id).URL_EXTRACTOR_NO_FILES_TO_REMOVE_MSG)
                 from COMMANDS.subtitles_cmd import clear_subs_check_cache
-                clear_subs_check_cache()
+                clear_subs_check_cache(user_id)
                 return
 
             removed_items = []
@@ -940,6 +980,13 @@ def url_distractor(app, message):
             def scan_and_remove_recursive_all(path, prefix=""):
                 """Recursively scan and remove files/folders, building a detailed structure list (NO EXCEPTIONS)"""
                 items = []
+                # Cancellation is cooperative: a short sleep does not mean the worker
+                # has finished. Keep active download files and their ancestor folders
+                # until the worker releases its directory registration (#385/#451).
+                protected_path = path if os.path.isdir(path) else os.path.dirname(path)
+                if is_directory_protected(protected_path):
+                    logger.info(f"Skipping /clean removal of active download path: {path}")
+                    return items
                 try:
                     if os.path.isfile(path):
                         os.remove(path)
@@ -957,6 +1004,9 @@ def url_distractor(app, message):
                             logger.error(get_logger_msg().URL_EXTRACTOR_ERROR_SCANNING_DIRECTORY_LOG_MSG.format(path=path, e=e))
                         
                         # Then remove the directory itself
+                        if is_directory_protected(path):
+                            logger.info(f"Skipping /clean rmtree of newly active download path: {path}")
+                            return items
                         shutil.rmtree(path)
                         items.append(f"{prefix}📁 {os.path.basename(path)}/")
                         items.extend(dir_items)
@@ -993,7 +1043,7 @@ def url_distractor(app, message):
             if not os.path.exists(user_dir):
                 send_to_all(message, safe_get_messages(user_id).URL_EXTRACTOR_NO_FILES_TO_REMOVE_MSG)
                 from COMMANDS.subtitles_cmd import clear_subs_check_cache
-                clear_subs_check_cache()
+                clear_subs_check_cache(user_id)
                 return
 
             removed_items = []
@@ -1003,6 +1053,13 @@ def url_distractor(app, message):
             def scan_and_remove_recursive(path, prefix=""):
                 """Recursively scan and remove files/folders, building a detailed structure list"""
                 items = []
+                # Cancellation is cooperative: a short sleep does not mean the worker
+                # has finished. Keep active download files and their ancestor folders
+                # until the worker releases its directory registration (#385/#451).
+                protected_path = path if os.path.isdir(path) else os.path.dirname(path)
+                if is_directory_protected(protected_path):
+                    logger.info(f"Skipping /clean removal of active download path: {path}")
+                    return items
                 try:
                     if os.path.isfile(path):
                         if os.path.basename(path) not in ["keyboard.txt", "tags.txt", "logs.txt", "lang.txt"]:
@@ -1021,6 +1078,9 @@ def url_distractor(app, message):
                             logger.error(get_logger_msg().URL_EXTRACTOR_ERROR_SCANNING_DIRECTORY_LOG_MSG.format(path=path, e=e))
                         
                         # Then remove the directory itself
+                        if is_directory_protected(path):
+                            logger.info(f"Skipping /clean rmtree of newly active download path: {path}")
+                            return items
                         shutil.rmtree(path)
                         items.append(f"{prefix}📁 {os.path.basename(path)}/")
                         items.extend(dir_items)
@@ -1051,7 +1111,7 @@ def url_distractor(app, message):
                 send_to_all(message, safe_get_messages(user_id).URL_EXTRACTOR_NO_FILES_TO_REMOVE_MSG)
             
             from COMMANDS.subtitles_cmd import clear_subs_check_cache
-            clear_subs_check_cache()
+            clear_subs_check_cache(user_id)
             
             # Clear Always Ask menu states (TRIM, SUBS, DUBS)
             try:
@@ -1246,6 +1306,11 @@ def url_distractor(app, message):
                 # These are HLS playlists, range fragments, or thumbnails copied
                 # from DevTools — they cannot be processed as a single video and
                 # generate ~38% of all errors when users spam them.
+                # EXCEPT manifests: a signed .mpd/.m3u8 playlist (e.g. a Vidio
+                # DASH manifest with hdnts exp/acl/hmac params) IS a single
+                # downloadable video for yt-dlp+ffmpeg; rejecting it told the
+                # user to "send the page URL" while the page itself was
+                # unsupported. Only raw segments/fragments stay rejected.
                 if raw_url:
                     try:
                         _cdn_parsed = urlparse(raw_url)
@@ -1263,7 +1328,7 @@ def url_distractor(app, message):
                                 logger.debug("URL_EXTRACTOR: CDN_REJECT_DOMAINS not present in deployed build; skipping CDN domain guard")
                             for _cdn_domain in (_cdn_reject_domains or []):
                                 _cdn_domain_lower = _cdn_domain.lower().strip()
-                                if _cdn_host == _cdn_domain_lower or _cdn_host.endswith('.' + _cdn_domain_lower):
+                                if (_cdn_host == _cdn_domain_lower or _cdn_host.endswith('.' + _cdn_domain_lower)) and not _is_downloadable_manifest(raw_url):
                                     logger.info(f"URL_EXTRACTOR: blocking raw CDN domain '{_cdn_domain}' for URL '{raw_url}'")
                                     _cdn_err_msg = (
                                         f"❌ <b>This is a raw CDN URL, not a video page.</b>\n\n"
@@ -1276,6 +1341,33 @@ def url_distractor(app, message):
                                     return
                     except Exception as _cdn_check_error:
                         logger.error(f"URL_EXTRACTOR: failed to apply CDN domain guard: {_cdn_check_error}")
+
+                # Known-unsupported domains (issue #523): sites where yt-dlp's
+                # generic extractor fails and gallery-dl has no extractor at
+                # all. Each attempt only burns an extraction roundtrip and
+                # echoes a raw "Fatal error" at the user, so answer once with
+                # a short human-readable message instead.
+                if raw_url:
+                    try:
+                        _ku_parsed = urlparse(raw_url)
+                        _ku_host = (_ku_parsed.hostname or '').lower()
+                        if _ku_host:
+                            from CONFIG.domains import DomainsConfig as _KUDC
+                            for _ku_domain in (getattr(_KUDC, 'KNOWN_UNSUPPORTED_DOMAINS', None) or []):
+                                _ku_domain_lower = _ku_domain.lower().strip()
+                                if _ku_host == _ku_domain_lower or _ku_host.endswith('.' + _ku_domain_lower):
+                                    logger.info(f"URL_EXTRACTOR: blocking known-unsupported domain '{_ku_host}' for URL '{raw_url}'")
+                                    _ku_err_msg = (
+                                        f"<blockquote>{safe_get_messages(user_id).ERROR_CHECK_SUPPORTED_SITES_MSG}</blockquote>\n"
+                                        f"────────────────\n"
+                                        f"❌ <b>Error Code:</b> <code>UNSUPPORTED_SOURCE</code>\n"
+                                        f"📝 <b>Description:</b> This site (<code>{_ku_host}</code>) is not supported: "
+                                        f"it has no yt-dlp or gallery-dl extractor. Please use another source."
+                                    )
+                                    send_error_to_user(message, _ku_err_msg, url=raw_url)
+                                    return
+                    except Exception as _ku_check_error:
+                        logger.error(f"URL_EXTRACTOR: failed to apply known-unsupported domain guard: {_ku_check_error}")
 
                 parsed = urlparse(raw_url)
                 path_lower = (parsed.path or "").lower()
@@ -1324,7 +1416,30 @@ def url_distractor(app, message):
                 return
             
             from COMMANDS.subtitles_cmd import clear_subs_check_cache
-            clear_subs_check_cache()
+            clear_subs_check_cache(user_id)
+            # Админский мульти-URL режим для gallery-dl (#admin-multi-img):
+            # сообщение без команды /img содержит несколько ссылок, и все они —
+            # gallery-dl (vk.com/album-...): гоняем каждую через image_command
+            # последовательно, со статус-сообщением как у process_multiple_urls_queue.
+            # Лимит количества ссылок (MAX_MULTI_URL_LIMIT) не применяется.
+            # Обычных пользователей не касается: их пачки идут прежним путём.
+            if is_admin and not text.startswith(Config.IMG_COMMAND):
+                try:
+                    from URL_PARSERS.video_extractor import extract_multiple_urls, has_range_syntax
+                    from URL_PARSERS.engine_router import is_gallerydl_url, process_admin_gallery_batch
+                    _batch_text = message.text if hasattr(message, 'text') and message.text else text
+                    _gallery_urls = extract_multiple_urls(_batch_text)
+                    # Диапазоны (*1*5, /vid 1-5) в пачке не поддерживаем —
+                    # плейлистные ограничения не трогаем, уходим в обычный поток.
+                    if len(_gallery_urls) > 1 and not has_range_syntax(_batch_text) \
+                            and all(is_gallerydl_url(_u) for _u in _gallery_urls):
+                        _g_url, _g_s, _g_e, _g_pl, _g_tags, _g_tags_text, _g_err = extract_url_range_tags(_batch_text)
+                        if _g_url and not _g_err:
+                            logger.info(f"🔍 [ADMIN MULTI-IMG] Admin {user_id} sent {len(_gallery_urls)} gallery-dl URLs, processing sequentially")
+                            if process_admin_gallery_batch(app, message, _gallery_urls, tags_text=(_g_tags_text or '')):
+                                return
+                except Exception as _gallery_batch_e:
+                    logger.error(f"URL_EXTRACTOR: admin gallery batch gate failed: {_gallery_batch_e}")
             # Централизованный роутер на gallery-dl для некоторых ссылок
             try:
                 try:
@@ -1529,7 +1644,7 @@ def url_distractor(app, message):
 
     logger.info(LoggerMsg.URL_EXTRACTOR_NO_MATCHING_COMMAND_LOG_MSG.format(user_id=user_id))
     from COMMANDS.subtitles_cmd import clear_subs_check_cache
-    clear_subs_check_cache()
+    clear_subs_check_cache(user_id)
 
 @app.on_callback_query(filters.regex("^keyboard\\|"))
 def keyboard_callback_handler_wrapper(app, callback_query):
@@ -1562,7 +1677,7 @@ def add_group_msg_callback(app, callback_query):
                 )
             
             # Answer callback query
-            callback_query.answer(safe_get_messages(user_id).URL_EXTRACTOR_CLOSED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).URL_EXTRACTOR_CLOSED_MSG)
             
             # Log the action
             send_to_logger(callback_query.message, safe_get_messages(user_id).URL_EXTRACTOR_ADD_GROUP_USER_CLOSED_MSG.format(user_id=user_id))
@@ -1570,7 +1685,7 @@ def add_group_msg_callback(app, callback_query):
     except Exception as e:
         # Log error and answer callback
         send_to_logger(callback_query.message, LoggerMsg.URL_EXTRACTOR_ADD_GROUP_CALLBACK_ERROR_LOG_MSG.format(e=e))
-        callback_query.answer(safe_get_messages(user_id).URL_EXTRACTOR_ERROR_OCCURRED_MSG, show_alert=True)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).URL_EXTRACTOR_ERROR_OCCURRED_MSG, show_alert=True)
 
 # Callback handler for audio hint close button
 @app.on_callback_query(filters.regex(r"^audio_hint\|"))
@@ -1587,7 +1702,7 @@ def audio_hint_callback(app, callback_query):
             except Exception:
                 pass
             # Answer callback query
-            callback_query.answer(safe_get_messages(user_id).URL_EXTRACTOR_CLOSED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).URL_EXTRACTOR_CLOSED_MSG)
             
             # Log the action
             send_to_logger(callback_query.message, safe_get_messages(user_id).URL_EXTRACTOR_AUDIO_HINT_CLOSED_MSG.format(user_id=user_id))
@@ -1595,7 +1710,7 @@ def audio_hint_callback(app, callback_query):
     except Exception as e:
         # Log error and answer callback
         send_to_logger(callback_query.message, LoggerMsg.URL_EXTRACTOR_AUDIO_HINT_CALLBACK_ERROR_LOG_MSG.format(e=e))
-        callback_query.answer(safe_get_messages(user_id).URL_EXTRACTOR_ERROR_OCCURRED_MSG, show_alert=True)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).URL_EXTRACTOR_ERROR_OCCURRED_MSG, show_alert=True)
 
 # Callback handler for link hint close button
 @app.on_callback_query(filters.regex(r"^link_hint\|"))
@@ -1612,7 +1727,7 @@ def link_hint_callback(app, callback_query):
             except Exception:
                 pass
             # Answer callback query
-            callback_query.answer(safe_get_messages(user_id).URL_EXTRACTOR_CLOSED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).URL_EXTRACTOR_CLOSED_MSG)
             
             # Log the action
             send_to_logger(callback_query.message, safe_get_messages(user_id).URL_EXTRACTOR_LINK_HINT_CLOSED_MSG.format(user_id=user_id))
@@ -1620,7 +1735,7 @@ def link_hint_callback(app, callback_query):
     except Exception as e:
         # Log error and answer callback
         send_to_logger(callback_query.message, LoggerMsg.URL_EXTRACTOR_LINK_HINT_CALLBACK_ERROR_LOG_MSG.format(e=e))
-        callback_query.answer(safe_get_messages(user_id).URL_EXTRACTOR_ERROR_OCCURRED_MSG, show_alert=True)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).URL_EXTRACTOR_ERROR_OCCURRED_MSG, show_alert=True)
 
 # Callback handler for language selection
 @app.on_callback_query(filters.regex(r"^lang_"))
@@ -1661,25 +1776,25 @@ def lang_callback(app, callback_query):
                 if '{lang_name}' in confirmation_msg:
                     confirmation_msg = confirmation_msg.format(lang_name=lang_name)
                 
-                callback_query.answer(confirmation_msg)
+                safe_callback_answer(callback_query, confirmation_msg)
                 callback_query.edit_message_text(
                     confirmation_msg,
                     parse_mode=enums.ParseMode.HTML
                 )
             else:
                 error_msg = safe_get_messages(user_id).LANG_ERROR_MSG if hasattr(safe_get_messages(user_id), 'LANG_ERROR_MSG') else "❌ Error changing language"
-                callback_query.answer(error_msg)
+                safe_callback_answer(callback_query, error_msg)
                 
         elif data == 'lang_close':
             # Close language selection
             close_msg = safe_get_messages(user_id).LANG_CLOSED_MSG if hasattr(safe_get_messages(user_id), 'LANG_CLOSED_MSG') else "Language selection closed"
-            callback_query.answer(close_msg)
+            safe_callback_answer(callback_query, close_msg)
             callback_query.edit_message_text(close_msg)
             
     except Exception as e:
         # Log error and answer callback
         from CONFIG.logger_msg import LoggerMsg
         send_to_logger(callback_query.message, LoggerMsg.URL_EXTRACTOR_LANGUAGE_CALLBACK_ERROR_LOG_MSG.format(e=e))
-        callback_query.answer(safe_get_messages(user_id).URL_EXTRACTOR_ERROR_OCCURRED_MSG, show_alert=True)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).URL_EXTRACTOR_ERROR_OCCURRED_MSG, show_alert=True)
 
 ######################################################  

@@ -226,11 +226,11 @@ Add my bots to your groups to get enhanced features and higher limits!
 • Max 1 file size: <b>8 GB </b>
 • Max 1 file quality: <b>UNLIM</b>
 • Max 1 file duration: <b>UNLIM</b>
-• Max number of downloads: <b>UNLIM</b>
+• Max number of downloads: <b>100 videos + 250 images / day</b>
 • Max URLs in one message: <b>10</b> (only in quality selection mode)
-• Max playlist items per 1 time: <b>50</b>
-• Max TikTok videos per 1 time: <b>500</b>
-• Max images per 1 time: <b>1000</b>
+• Max playlist items per 1 time: <b>10</b>
+• Max TikTok videos per 1 time: <b>100</b>
+• Max images per 1 time: <b>250</b>
 • URL rate limits: <b>5/min, 60/hour, 1000/day</b>
 • Command limit: <b>20/min</b>
 • 1 Download max time: <b>2 hours</b>
@@ -244,16 +244,17 @@ Add my bots to your groups to get enhanced features and higher limits!
 • Max video+subs file size: <b>500 MB</b>
 • Max video+subs quality: <b>720p</b></blockquote>
 ————————————
-🚀 <b>Paid Group Benefits (2️⃣x Limits):</b>
+🚀 <b>Paid Group Benefits (🔟x Limits):</b>
 <blockquote>•  🗂 Structured neat media vault sorted by topics 👍
 •  📁 Bots reply in the topic you call them
 •  📌 Auto pin status message with download progress
 •  🖼 /img command downloads media as 10-item albums
 • Max 1 file size: <b>16 GB</b> ⬆️
-• Max URLs in one message: <b>20</b> ⬆️ (only in quality selection mode)
+• Max URLs in one message: <b>100</b> ⬆️ (only in quality selection mode)
 • Max playlist items per 1 time: <b>100</b> ⬆️
 • Max TikTok videos per 1 time: 1000 ⬆️
-• Max images per 1 time: 2000 ⬆️
+• Max images per 1 time: 2500 ⬆️
+• Max number of downloads: <b>UNLIM</b> ⬆️
 • URL rate limits: <b>10/min, 120/hour, 2000/day</b> ⬆️
 • Command limit: <b>40/min</b> ⬆️
 • 1 Download max time: <b>4 hours</b> ⬆️
@@ -273,7 +274,7 @@ Add my bots to your groups to get enhanced features and higher limits!
 • Payment: 💎TON or other methods💲
 • Support: Full technical support included</blockquote>
 ————————————
-You can add my bots to your group to unblock free 🔞<b>NSFW</b> and to double (x2️⃣) all limits.
+You can add my bots to your group to unblock free 🔞<b>NSFW</b> and to multiply all limits by 10 (x🔟).
 Contact me if you want me to allow your group to use my bots @iilililiiillliiliililliilliliiil
 ————————————
 💡<b>TIP:</b> <blockquote>You can chip in money with any amount of your friends (for example 100 people) and made 1 purchase for whole group - ALL GROUP MEMBERS WILL HAVE FULL UNLIMITED ACCESS to all bots functions in that group for just <b>0.05$</b></blockquote>
@@ -1396,6 +1397,7 @@ Más información: /playlist"""
     ALWAYS_ASK_CREATED_NEW_BOTTOM_ROW_MSG = "Nueva fila inferior creada"
     ALWAYS_ASK_NO_VIDEOS_FOUND_IN_PLAYLIST_MSG = "No se encontraron videos en la lista de reproducción"
     ALWAYS_ASK_VIDEO_UNAVAILABLE_MSG = "🚫 <b>This video is unavailable.</b>\nIt may have been deleted, made private, or restricted by the platform. Please try another link."
+    ALWAYS_ASK_FORMAT_UNAVAILABLE_MSG = "❌ **Formato No Disponible**\n\nEl formato de video solicitado no está disponible para este video."
     ALWAYS_ASK_UNSUPPORTED_URL_MSG = "URL no soportada"
     ALWAYS_ASK_NO_VIDEO_COULD_BE_FOUND_MSG = "No se pudo encontrar video"
     ALWAYS_ASK_NO_VIDEO_FOUND_MSG = "No se encontró video"
@@ -1693,20 +1695,20 @@ Más información: /playlist"""
 
     PROXY_COUNTRY_SELECT_HEADER_MSG = "🌍 Seleccionar país:"
     PROXY_COUNTRY_CLEAR_BUTTON_MSG = "❌ Borrar selección de país"
-    PROXY_COUNTRY_SELECTED_MSG = "✅ País seleccionado: {país} (código: {country_code})"
+    PROXY_COUNTRY_SELECTED_MSG = "✅ País seleccionado: {country} (código: {country_code})"
     PROXY_COUNTRY_PROXIES_AVAILABLE_MSG = "📊 Proxies disponibles: {proxy_count} (HTTP: {http_count}, SOCKS5: {socks5_count})"
     PROXY_COUNTRY_TRY_ORDER_MSG = "🔄 El bot probará HTTP primero y luego SOCKS5"
     PROXY_COUNTRY_AUTO_ENABLED_MSG = "💡 Proxy habilitado automáticamente para el país seleccionado"
     PROXY_COUNTRY_CLEARED_MSG = "✅ Selección de país borrada"
     PROXY_COUNTRY_CLEARED_CALLBACK_MSG = "✅ Selección de país borrada"
-    PROXY_COUNTRY_SELECTED_CALLBACK_MSG = "✅ País seleccionado: {país}"
-    PROXY_COUNTRY_FROM_FILE_MSG = "🌍 Usando país del archivo: {país}"
+    PROXY_COUNTRY_SELECTED_CALLBACK_MSG = "✅ País seleccionado: {country}"
+    PROXY_COUNTRY_FROM_FILE_MSG = "🌍 Usando país del archivo: {country}"
 
     PROXY_COUNTRY_AVAILABLE_COUNTRIES_MSG = "🌍 Países disponibles desde el archivo: {count}"
     PROXY_COUNTRY_NOT_AVAILABLE_MSG = "❌ Proxy no disponible para este país. Pruebe otro país."
     PROXY_COUNTRY_SET_BY_COMMAND_MSG = "✅ Proxy establecido: país {country} (código: {country_code})"
 
-    PROXY_COUNTRY_SELECTED_IN_MENU_MSG = "🌍 País seleccionado: {país} (código: {country_code})"
+    PROXY_COUNTRY_SELECTED_IN_MENU_MSG = "🌍 País seleccionado: {country} (código: {country_code})"
     PROXY_COUNTRY_ENABLED_FOR_COUNTRY_MSG = "✅ Proxy habilitado para este país"
     PROXY_COUNTRY_DISABLED_FOR_COUNTRY_MSG = "⚠️ Proxy deshabilitado (presione TODO (AUTO) para habilitar)"
     # MediaInfo command button texts

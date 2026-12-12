@@ -227,11 +227,11 @@ Add my bots to your groups to get enhanced features and higher limits!
 • Max 1 file size: <b>8 GB </b>
 • Max 1 file quality: <b>UNLIM</b>
 • Max 1 file duration: <b>UNLIM</b>
-• Max number of downloads: <b>UNLIM</b>
+• Max number of downloads: <b>100 videos + 250 images / day</b>
 • Max URLs in one message: <b>10</b> (only in quality selection mode)
-• Max playlist items per 1 time: <b>50</b>
-• Max TikTok videos per 1 time: <b>500</b>
-• Max images per 1 time: <b>1000</b>
+• Max playlist items per 1 time: <b>10</b>
+• Max TikTok videos per 1 time: <b>100</b>
+• Max images per 1 time: <b>250</b>
 • URL rate limits: <b>5/min, 60/hour, 1000/day</b>
 • Command limit: <b>20/min</b>
 • 1 Download max time: <b>2 hours</b>
@@ -245,16 +245,17 @@ Add my bots to your groups to get enhanced features and higher limits!
 • Max video+subs file size: <b>500 MB</b>
 • Max video+subs quality: <b>720p</b></blockquote>
 ————————————
-🚀 <b>Paid Group Benefits (2️⃣x Limits):</b>
+🚀 <b>Paid Group Benefits (🔟x Limits):</b>
 <blockquote>•  🗂 Structured neat media vault sorted by topics 👍
 •  📁 Bots reply in the topic you call them
 •  📌 Auto pin status message with download progress
 •  🖼 /img command downloads media as 10-item albums
 • Max 1 file size: <b>16 GB</b> ⬆️
-• Max URLs in one message: <b>20</b> ⬆️ (only in quality selection mode)
+• Max URLs in one message: <b>100</b> ⬆️ (only in quality selection mode)
 • Max playlist items per 1 time: <b>100</b> ⬆️
 • Max TikTok videos per 1 time: 1000 ⬆️
-• Max images per 1 time: 2000 ⬆️
+• Max images per 1 time: 2500 ⬆️
+• Max number of downloads: <b>UNLIM</b> ⬆️
 • URL rate limits: <b>10/min, 120/hour, 2000/day</b> ⬆️
 • Command limit: <b>40/min</b> ⬆️
 • 1 Download max time: <b>4 hours</b> ⬆️
@@ -274,7 +275,7 @@ Add my bots to your groups to get enhanced features and higher limits!
 • Payment: 💎TON or other methods💲
 • Support: Full technical support included</blockquote>
 ————————————
-You can add my bots to your group to unblock free 🔞<b>NSFW</b> and to double (x2️⃣) all limits.
+You can add my bots to your group to unblock free 🔞<b>NSFW</b> and to multiply all limits by 10 (x🔟).
 Contact me if you want me to allow your group to use my bots @iilililiiillliiliililliilliliiil
 ————————————
 💡<b>TIP:</b> <blockquote>You can chip in money with any amount of your friends (for example 100 people) and made 1 purchase for whole group - ALL GROUP MEMBERS WILL HAVE FULL UNLIMITED ACCESS to all bots functions in that group for just <b>0.05$</b></blockquote>
@@ -1397,6 +1398,7 @@ Use:
     ALWAYS_ASK_CREATED_NEW_BOTTOM_ROW_MSG = "نیا نیچے کی قطار بنائی گئی"
     ALWAYS_ASK_NO_VIDEOS_FOUND_IN_PLAYLIST_MSG = "پلے لسٹ میں کوئی ویڈیوز نہیں ملیں"
     ALWAYS_ASK_VIDEO_UNAVAILABLE_MSG = "🚫 <b>This video is unavailable.</b>\nIt may have been deleted, made private, or restricted by the platform. Please try another link."
+    ALWAYS_ASK_FORMAT_UNAVAILABLE_MSG = "❌ **فارمیٹ دستیاب نہیں**\n\nدرخواست کردہ ویڈیو فارمیٹ اس ویڈیو کے لیے دستیاب نہیں ہے۔"
     ALWAYS_ASK_UNSUPPORTED_URL_MSG = "غیر معاون URL"
     ALWAYS_ASK_NO_VIDEO_COULD_BE_FOUND_MSG = "کوئی ویڈیو نہیں مل سکی"
     ALWAYS_ASK_NO_VIDEO_FOUND_MSG = "کوئی ویڈیو نہیں ملی"
@@ -1694,20 +1696,20 @@ Use:
 
     PROXY_COUNTRY_SELECT_HEADER_MSG = "🌍 ملک منتخب کریں:"
     PROXY_COUNTRY_CLEAR_BUTTON_MSG = "❌ ملک کا واضح انتخاب"
-    PROXY_COUNTRY_SELECTED_MSG = "✅ ملک منتخب: {ملک} (کوڈ: {ملک_کوڈ})"
-    PROXY_COUNTRY_PROXIES_AVAILABLE_MSG = "📊 دستیاب پراکسی: {پراکسی_کاؤنٹ} (HTTP: {HTTP_Count} ، SOCKKS5: {SOCKS5_COUNT})"
+    PROXY_COUNTRY_SELECTED_MSG = "✅ ملک منتخب: {country} (کوڈ: {country_code})"
+    PROXY_COUNTRY_PROXIES_AVAILABLE_MSG = "📊 دستیاب پراکسی: {proxy_count} (HTTP: {HTTP_Count} ، SOCKKS5: {SOCKS5_COUNT})"
     PROXY_COUNTRY_TRY_ORDER_MSG = "🔄 BOT پہلے HTTP آزمائے گا ، پھر SOCKS5"
     PROXY_COUNTRY_AUTO_ENABLED_MSG = "💡 منتخب کردہ ملک کے لئے خود بخود پراکسی فعال"
     PROXY_COUNTRY_CLEARED_MSG = "✅ ملک کا انتخاب صاف ہوگیا"
     PROXY_COUNTRY_CLEARED_CALLBACK_MSG = "✅ ملک کا انتخاب صاف ہوگیا"
-    PROXY_COUNTRY_SELECTED_CALLBACK_MSG = "✅ ملک منتخب: {ملک}"
-    PROXY_COUNTRY_FROM_FILE_MSG = "file فائل سے ملک کا استعمال: {ملک}"
+    PROXY_COUNTRY_SELECTED_CALLBACK_MSG = "✅ ملک منتخب: {country}"
+    PROXY_COUNTRY_FROM_FILE_MSG = "file فائل سے ملک کا استعمال: {country}"
 
-    PROXY_COUNTRY_AVAILABLE_COUNTRIES_MSG = "file فائل سے دستیاب ممالک: {گنتی}"
+    PROXY_COUNTRY_AVAILABLE_COUNTRIES_MSG = "file فائل سے دستیاب ممالک: {count}"
 
     PROXY_COUNTRY_NOT_AVAILABLE_MSG = "❌ اس ملک کے لیے پراکسی دستیاب نہیں۔ دوسرا ملک آزمائیں۔"
     PROXY_COUNTRY_SET_BY_COMMAND_MSG = "✅ پراکسی سیٹ ہو گئی: ملک {country} (کوڈ: {country_code})"
-    PROXY_COUNTRY_SELECTED_IN_MENU_MSG = "🌍 منتخب ملک: {ملک} (کوڈ: {ملک_کوڈ})"
+    PROXY_COUNTRY_SELECTED_IN_MENU_MSG = "🌍 منتخب ملک: {country} (کوڈ: {country_code})"
     PROXY_COUNTRY_ENABLED_FOR_COUNTRY_MSG = "✅ اس ملک کے لئے پراکسی فعال ہے"
     PROXY_COUNTRY_DISABLED_FOR_COUNTRY_MSG = "⚠ پراکسی غیر فعال (قابل بنانے کے لئے تمام (آٹو) دبائیں)"
     # MediaInfo command button texts

@@ -225,11 +225,11 @@ class Messages(object):
 • Макс. размер 1 файла: <b>8 ГБ</b>
 • Макс. качество 1 файла: <b>БЕЗЛИМИТ</b>
 • Макс. длительность 1 файла: <b>БЕЗЛИМИТ</b>
-• Макс. количество загрузок: <b>БЕЗЛИМИТ</b>
+• Макс. количество загрузок: <b>100 видео + 250 изображений в день</b>
 • Макс. ссылок в одном сообщении: <b>10</b> (только в режиме с выбранным качеством)
-• Макс. элементов плейлиста за 1 раз: <b>50</b>
-• Макс. видео TikTok за 1 раз: <b>500</b>
-• Макс. изображений за 1 раз: <b>1000</b>
+• Макс. элементов плейлиста за 1 раз: <b>10</b>
+• Макс. видео TikTok за 1 раз: <b>100</b>
+• Макс. изображений за 1 раз: <b>250</b>
 • Лимиты на отправку ссылок: <b>5/мин, 60/час, 1000/день</b>
 • Лимит команд: <b>20/мин</b>
 • 1 загрузка макс. время: <b>2 часа</b>
@@ -243,16 +243,17 @@ class Messages(object):
 • Макс. размер видео+субтитры: <b>500 МБ</b>
 • Макс. качество видео+субтитры: <b>720p</b></blockquote>
 ————————————
-🚀 <b>Преимущества платной группы (2️⃣x лимиты):</b>
+🚀 <b>Преимущества платной группы (🔟x лимиты):</b>
 <blockquote>•  🗂 Структурированное аккуратное медиа хранилище, отсортированное по темам 👍
 •  📁 Боты отвечают в теме, в которой вы их вызываете
 •  📌 Автозакрепление статусного сообщения с прогрессом загрузки
 •  🖼 Команда /img загружает медиа как альбомы по 10 элементов
 • Макс. размер 1 файла: <b>16 ГБ</b> ⬆️
-• Макс. ссылок в одном сообщении: <b>20</b> ⬆️ (только в режиме с выбранным качеством)
+• Макс. ссылок в одном сообщении: <b>100</b> ⬆️ (только в режиме с выбранным качеством)
 • Макс. элементов плейлиста за 1 раз: <b>100</b> ⬆️
 • Макс. видео TikTok за 1 раз: 1000 ⬆️
-• Макс. изображений за 1 раз: 2000 ⬆️
+• Макс. изображений за 1 раз: 2500 ⬆️
+• Макс. количество загрузок: <b>БЕЗЛИМИТ</b> ⬆️
 • Лимиты на отправку ссылок: <b>10/мин, 120/час, 2000/день</b> ⬆️
 • Лимит команд: <b>40/мин</b> ⬆️
 • 1 загрузка макс. время: <b>4 часа</b> ⬆️
@@ -272,7 +273,7 @@ class Messages(object):
 • Оплата: 💎TON или другие методы💲
 • Поддержка: Полная техническая поддержка включена</blockquote>
 ————————————
-Вы можете добавить моих ботов в вашу группу, чтобы разблокировать бесплатный 🔞<b>NSFW</b> и удвоить (x2️⃣) все лимиты.
+Вы можете добавить моих ботов в вашу группу, чтобы разблокировать бесплатный 🔞<b>NSFW</b> и увеличить в 10 раз (x🔟) все лимиты.
 Свяжитесь со мной, если хотите, чтобы я разрешил вашей группе использовать моих ботов @iilililiiillliiliililliilliliiil
 ————————————
 💡<b>СОВЕТ:</b> <blockquote>Вы можете скинуться деньгами с любым количеством ваших друзей (например, 100 человек) и сделать 1 покупку для всей группы - ВСЕ УЧАСТНИКИ ГРУППЫ ПОЛУЧАТ ПОЛНЫЙ НЕОГРАНИЧЕННЫЙ ДОСТУП ко всем функциям ботов в этой группе всего за <b>0.05$</b></blockquote>
@@ -511,6 +512,8 @@ class Messages(object):
     ARGS_DAY_RANGE_MSG = "❌ День должен быть между 01 и 31"
     ARGS_INVALID_DATE_MSG = "❌ Неверный формат даты"
     ARGS_INVALID_XFF_MSG = "❌ XFF должен быть 'default', 'never', код страны (например, US) или IP блок (например, 192.168.1.0/24)"
+    ARGS_INVALID_PLAYLIST_ITEMS_MSG = "❌ Укажите номера и диапазоны, например 1,3,5-7 или 2:10"
+    ARGS_HEADERS_STRINGS_ONLY_MSG = "❌ Имена и значения заголовков должны быть строками в одну строку"
     ARGS_NO_CUSTOM_MSG = "Пользовательские аргументы не установлены. Все параметры используют значения по умолчанию."
     ARGS_RESET_SUCCESS_MSG = "✅ Все аргументы сброшены к значениям по умолчанию."
     ARGS_TEXT_TOO_LONG_MSG = "❌ Текст слишком длинный. Максимум 500 символов."
@@ -829,6 +832,7 @@ class Messages(object):
     )
     ADMIN_BLOCK_USER_USAGE_MSG = "❌ Использование: /block_user <user_id>"
     ADMIN_CANNOT_DELETE_ADMIN_MSG = "🚫 Администратор не может удалить администратора"
+    ADMIN_USER_ID_INVALID_MSG = "Неверный ID пользователя: {user_id}\nОжидается числовой Telegram ID (например 123456789)."
     ADMIN_USER_BLOCKED_MSG = "Пользователь заблокирован 🔒❌\n \nID: <code>{user_id}</code>\nДата блокировки: {date}"
     ADMIN_USER_ALREADY_BLOCKED_MSG = "<code>{user_id}</code> уже заблокирован ❌😐"
     ADMIN_NOT_ADMIN_MSG = "🚫 Извините! Вы не администратор"
@@ -1025,6 +1029,7 @@ class Messages(object):
     
     # Additional admin command messages
     ADMIN_ACCESS_DENIED_AUTO_DELETE_MSG = "❌ Доступ запрещен. Только для администраторов."
+    ADMIN_GET_LOGS_USAGE_MSG = "Использование: /log <user_id> - логи загрузок пользователя."
     ADMIN_USER_LOGS_TOTAL_MSG = "Всего: <b>{total}</b>\n<b>{user_id}</b> - логи (Последние 10):\n\n{format_str}"
     
     # Additional keyboard command messages
@@ -1050,6 +1055,10 @@ class Messages(object):
     COOKIE_FALLBACK_UNEXPECTED_MSG = "❌ Неожиданная ошибка при загрузке резервного cookie."
     COOKIES_BROWSER_NOT_INSTALLED_MSG = "⚠️ Браузер {browser} не установлен."
     COOKIES_SAVED_USING_BROWSER_MSG = "✅ Cookies сохранены используя браузер: {browser}"
+    COOKIES_LIVE_BROWSER_SAVED_MSG = "✅ Cookies взяты из живой сессии браузера ({service}): {count} шт."
+    COOKIES_LIVE_BROWSER_LOG_MSG = "Cookies из живого браузера сохранены для пользователя {user_id}: сервис={service}, количество={count}"
+    COOKIES_LIVE_BROWSER_FAILED_MSG = "❌ Не удалось сохранить cookies из живой сессии браузера."
+    COOKIES_LIVE_BROWSER_EMPTY_MSG = "ℹ️ В живой сессии браузера пока нет входа в {service}, беру запасной источник."
     COOKIES_FAILED_TO_SAVE_MSG = "❌ Не удалось сохранить cookies: {error}"
     COOKIES_YOUTUBE_WORKING_PROPERLY_MSG = "✅ YouTube cookies работают правильно"
     COOKIES_YOUTUBE_EXPIRED_INVALID_MSG = "❌ YouTube cookies истекли или недействительны\n\nИспользуйте /cookie для получения новых cookies"
@@ -1207,6 +1216,7 @@ class Messages(object):
     ADMIN_CACHE_RELOADED_AUTO_LOG_MSG = "Кэш Firebase перезагружен автоматической задачей."
     ADMIN_CACHE_RELOADED_ADMIN_LOG_MSG = "Кэш Firebase перезагружен администратором."
     ADMIN_ERROR_RELOADING_CACHE_LOG_MSG = "Ошибка перезагрузки кэша Firebase: {error}"
+    ADMIN_BROADCAST_EMPTY_MSG = "Нечего рассылать.\nОтправьте /broadcast <текст> или сделайте reply /broadcast на сообщение."
     ADMIN_BROADCAST_INITIATED_LOG_MSG = "Трансляция инициирована. Текст:\n{broadcast_text}"
     ADMIN_BROADCAST_SENT_LOG_MSG = "Трансляционное сообщение отправлено всем пользователям."
     ADMIN_BROADCAST_FAILED_LOG_MSG = "Не удалось транслировать сообщение: {error}"
@@ -1396,6 +1406,7 @@ class Messages(object):
     ALWAYS_ASK_CREATED_NEW_BOTTOM_ROW_MSG = "Создан новый нижний ряд"
     ALWAYS_ASK_NO_VIDEOS_FOUND_IN_PLAYLIST_MSG = "В плейлисте не найдено видео"
     ALWAYS_ASK_VIDEO_UNAVAILABLE_MSG = "🚫 <b>This video is unavailable.</b>\nIt may have been deleted, made private, or restricted by the platform. Please try another link."
+    ALWAYS_ASK_FORMAT_UNAVAILABLE_MSG = "❌ **Формат недоступен**\n\nЗапрошенный формат видео недоступен для этого видео."
     ALWAYS_ASK_UNSUPPORTED_URL_MSG = "Неподдерживаемый URL"
     ALWAYS_ASK_NO_VIDEO_COULD_BE_FOUND_MSG = "Не удалось найти видео"
     ALWAYS_ASK_NO_VIDEO_FOUND_MSG = "Видео не найдено"
@@ -1600,6 +1611,7 @@ class Messages(object):
     PLAYLIST_VIDEOS_SENT_LOG_MSG = "Видео плейлиста отправлены: {sent}/{total} файлов (качество={quality}) пользователю {user_id}"
     UNKNOWN_ERROR_MSG = "❌ Неизвестная ошибка: {error}"
     SKIPPING_UNSUPPORTED_FILE_TYPE_MSG = "Пропуск неподдерживаемого типа файла в плейлисте по индексу {index}"
+    VIDEO_TOO_LONG_MSG = "❌ Это видео длиннее лимита бота в {max_hours} часов, поэтому оно пропущено (файл не скачан)."
     FFMPEG_NOT_FOUND_MSG = "❌ FFmpeg не найден. Пожалуйста, установите FFmpeg."
     CONVERSION_TO_MP4_FAILED_MSG = "❌ Конвертация в MP4 не удалась: {error}"
     EMBEDDING_SUBTITLES_WARNING_MSG = "⚠️ Встраивание субтитров может занять много времени (до 1 мин на 1 мин видео)!\n🔥 Начинаем вжигание субтитров..."
@@ -1759,6 +1771,7 @@ class Messages(object):
     LANG_CHANGED_MSG = "✅ Язык изменен на {lang_name}"
     LANG_ERROR_MSG = "❌ Ошибка изменения языка"
     LANG_CLOSED_MSG = "Выбор языка закрыт"
+    LANG_INVALID_ARGUMENT_MSG = "❌ Неизвестный код языка. Отправьте /lang, чтобы выбрать из списка, или код, например /lang ru. Коды: en, ru, ar, in, zh, es, fr, bn, pt, ur, id, ja, tl, ha, vi, it, de, tr, ko, pl, uk, fa, th, uz, kk"
     # Clean command additional messages
     
     # Cookies command additional messages
@@ -2359,4 +2372,50 @@ class Messages(object):
         "<b>После обновления cookies попробуйте снова!</b>"
     )
 
+    # gallery-dl known failures (issues #486, #473, #480)
+    IMG_TWITTER_UNAVAILABLE_MSG = (
+        "🚫 <b>Пост недоступен</b>\n\n"
+        "X/Twitter сообщает, что пост или его медиа недоступны: скорее всего, они удалены, "
+        "скрыты автором или аккаунт заблокирован.\n\n"
+        "<b>URL:</b> <code>{url}</code>\n\n"
+        "Если пост виден вам в браузере (например, контент 18+ или закрытый аккаунт), "
+        "отправьте свои cookies X командой <code>/cookie</code> и попробуйте снова."
+    )
+    IMG_UNSPLASH_BLOCKED_MSG = (
+        "🚫 <b>Unsplash сейчас недоступен</b>\n\n"
+        "Unsplash отклонил анонимный запрос бота (401 Unauthorized). "
+        "Это ограничение на стороне Unsplash, cookies и настройки не помогут.\n\n"
+        "<b>URL:</b> <code>{url}</code>\n\n"
+        "Скачайте изображение напрямую с сайта Unsplash или попробуйте позже."
+    )
+    IMG_CONTENT_NOT_FOUND_MSG = (
+        "🚫 <b>Контент не найден</b>\n\n"
+        "Сайт сообщает, что такого контента нет (404): он удалён или ссылка неверна.\n\n"
+        "<b>URL:</b> <code>{url}</code>"
+    )
+    IMG_RATE_LIMITED_MSG = (
+        "⏳ <b>Временное ограничение запросов</b>\n\n"
+        "Сайт сейчас ограничивает запросы бота. С самим контентом всё может быть в порядке.\n\n"
+        "<b>URL:</b> <code>{url}</code>\n\n"
+        "Попробуйте снова через несколько минут."
+    )
+
+    # Always Ask menu: classified extraction errors (issues #386, #387, #477, #481)
+    ALWAYS_ASK_PREMIERE_PENDING_MSG = "\U0001F3AC <b>Это премьера, которая ещё не началась.</b>\nВернитесь, когда премьера стартует."
+    ALWAYS_ASK_COOKIES_REQUIRED_MSG = "\U0001F36A <b>Сайт требует свежие cookies для доступа к видео.</b>\nЭкспортируйте cookies этого сайта из браузера и отправьте их командой <code>/cookie</code>, затем повторите попытку."
+    ALWAYS_ASK_SITE_REJECTED_REQUEST_MSG = "\U0001F6AB <b>Сайт отклонил запрос (HTTP 4xx).</b>\nСсылка может быть битой, устаревшей или недоступной публично. Проверьте её в браузере или попробуйте другую."
+    ALWAYS_ASK_MENU_EXPIRED_MSG = "⌛ Это меню устарело. Пожалуйста, отправьте ссылку ещё раз."
+
     #######################################################
+
+    # Post-processing failure with the real cause (issue #485): the old text
+    # blamed "invalid characters in the filename" for every ffmpeg failure.
+    FILE_PROCESSING_ERROR_POSTPROCESS_MSG = (
+        "❌ <b>Ошибка обработки файла</b>\n\n"
+        "Видео скачано, но постобработка ffmpeg (склейка/конвертация/ремукс) завершилась ошибкой, "
+        "Исходный поток может быть повреждён или иметь неподдерживаемый формат. "
+        "Попробуйте другое качество/формат или повторите позже.\n\n"
+    )
+
+    # Image-only Pinterest fallback (issue #480)
+    ALWAYS_ASK_PINTEREST_NO_VIDEO_MSG = '<b>В этом Pinterest-пине не найдены видеоформаты.</b> Возможно, в нём только изображения. Используйте <code>/img</code> или кнопку gallery-dl ниже.'

@@ -1,4 +1,5 @@
 # Keyboard Command Module
+from HELPERS.safe_messeger import safe_callback_answer
 import os
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove, ReplyKeyboardMarkup, ReplyParameters
 from pyrogram import enums
@@ -21,27 +22,28 @@ def keyboard_command(app, message):
     if hasattr(message, 'command') and message.command and len(message.command) > 1:
         arg = message.command[1].lower()
         if arg in ["off", "1x3", "2x3", "full"]:
-            # Apply setting directly
+            # Preserve the canonical lowercase x in layout names.
+            setting = arg.upper() if arg in ("off", "full") else arg
             with open(keyboard_file, 'w', encoding='utf-8') as f:
-                f.write(arg.upper())
+                f.write(setting)
             
             # Show confirmation by editing the original message
             result = safe_edit_message_text(
                 message.chat.id,
                 message.id,
-                safe_get_messages(user_id).KEYBOARD_UPDATED_MSG.format(setting=arg.upper()),
+                safe_get_messages(user_id).KEYBOARD_UPDATED_MSG.format(setting=setting),
                 parse_mode=enums.ParseMode.MARKDOWN
             )
             # If editing failed, send new message as fallback
             if result is None:
                 safe_send_message(
                     message.chat.id,
-                    safe_get_messages(user_id).KEYBOARD_UPDATED_MSG.format(setting=arg.upper()),
+                    safe_get_messages(user_id).KEYBOARD_UPDATED_MSG.format(setting=setting),
                     message=message
                 )
             
             # Apply visual keyboard immediately
-            apply_keyboard_setting(app, message.chat.id, arg.upper(), user_id=user_id)
+            apply_keyboard_setting(app, message.chat.id, setting, user_id=user_id)
             
             # Log the action
             send_to_logger(message, safe_get_messages(user_id).KEYBOARD_SET_LOG_MSG.format(user_id=user_id, setting=arg.upper()))
@@ -120,10 +122,10 @@ def keyboard_callback_handler(app, callback_query):
     if setting == "close":
         try:
             callback_query.message.delete()
-            callback_query.answer(safe_get_messages(user_id).URL_EXTRACTOR_CLOSED_MSG)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).URL_EXTRACTOR_CLOSED_MSG)
             return
         except Exception as e:
-            callback_query.answer(safe_get_messages(user_id).URL_EXTRACTOR_ERROR_OCCURRED_MSG, show_alert=True)
+            safe_callback_answer(callback_query, safe_get_messages(user_id).URL_EXTRACTOR_ERROR_OCCURRED_MSG, show_alert=True)
             return
     
     user_dir = f'./users/{user_id}'
@@ -159,7 +161,7 @@ def keyboard_callback_handler(app, callback_query):
             )
 
         # Answer callback query
-        callback_query.answer(safe_get_messages(user_id).KEYBOARD_SET_TO_MSG.format(setting=setting))
+        safe_callback_answer(callback_query, safe_get_messages(user_id).KEYBOARD_SET_TO_MSG.format(setting=setting))
 
         # Apply visual keyboard immediately
         if setting == "OFF":
@@ -209,7 +211,7 @@ safe_get_messages(user_id).KEYBOARD_EMOJI_ACTIVATED_MSG,
         send_to_logger(callback_query.message, safe_get_messages(user_id).KEYBOARD_SET_CALLBACK_LOG_MSG.format(user_id=user_id, setting=setting))
 
     except Exception as e:
-        callback_query.answer(safe_get_messages(user_id).KEYBOARD_ERROR_PROCESSING_MSG, show_alert=True)
+        safe_callback_answer(callback_query, safe_get_messages(user_id).KEYBOARD_ERROR_PROCESSING_MSG, show_alert=True)
         from HELPERS.logger import logger
         logger.error(f"Error processing keyboard setting: {e}")
 

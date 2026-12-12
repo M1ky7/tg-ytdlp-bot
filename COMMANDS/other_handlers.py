@@ -1,5 +1,6 @@
 # #############################################################################################################################
 
+from HELPERS.safe_messeger import safe_callback_answer
 import os
 import re
 from pyrogram import filters, enums
@@ -7,7 +8,7 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyPara
 from HELPERS.safe_messeger import safe_send_message
 
 from HELPERS.app_instance import get_app
-from HELPERS.decorators import background_handler
+from HELPERS.decorators import background_handler, light_only, message_has_url
 from HELPERS.logger import send_to_logger, send_to_user
 from HELPERS.limitter import is_user_in_channel, check_user, check_playlist_range_limits
 from HELPERS.download_status import get_active_download, can_start_download
@@ -61,7 +62,7 @@ def _close_callback(callback_query, answer_msg_key: str, log_msg_key: str) -> No
         callback_query.message.delete()
     except Exception:
         callback_query.edit_message_reply_markup(reply_markup=None)
-    callback_query.answer(getattr(_messages, answer_msg_key, ""))
+    safe_callback_answer(callback_query, getattr(_messages, answer_msg_key, ""))
     send_to_logger(callback_query.message, getattr(_messages, log_msg_key, ""))
 
 
@@ -77,7 +78,7 @@ def help_msg_callback(app, callback_query):
 
 # Command to Download Audio from a Video url
 @app.on_message(filters.command("audio") & filters.private)
-@background_handler(label="audio_command")
+@background_handler(label="audio_command", heavy_if=message_has_url)
 def audio_command_handler(app, message):
     user_id = message.chat.id
     is_admin = int(user_id) in Config.ADMIN
@@ -91,22 +92,17 @@ def audio_command_handler(app, message):
     user_dir = os.path.join("users", str(user_id))
     create_directory(user_dir)
     text = message.text
-    # Нормализация синтаксиса диапазона: 
-    # поддержка «/audio 1-10 URL» → преобразуем во «/audio URL*1*10» для единого пайплайна
+    # «/audio 1-10 URL [#tags]» -> «/audio URL*1*10 [#tags]» (same rules as /vid: -3-7, 3-)
     try:
         parts = (text or '').split()
         if len(parts) >= 3 and parts[0].lower().startswith('/audio'):
-            if re.match(r"^\d+-\d*$", parts[1]):
-                rng = parts[1]
-                start_str, end_str = rng.split('-')
-                start_val = int(start_str)
-                end_val = int(end_str) if end_str != '' else None
-                if start_val and start_val >= 1:
-                    url_candidate = ' '.join(parts[2:]).strip()
-                    if end_val is not None:
-                        text = f"/audio {url_candidate}*{start_val}*{end_val}"
-                    else:
-                        text = f"/audio {url_candidate}*{start_val}*"
+            from URL_PARSERS.playlist_utils import command_args_to_range_text
+            from HELPERS.limitter import range_limit_for_url
+            converted = command_args_to_range_text(parts[1:], range_limit_for_url(parts[2])[0])
+            if converted:
+                text = f"/audio {converted}"
+                # The downloader reparses message.text for the end and direction.
+                message.text = text
     except Exception:
         pass
     url, _, _, _, tags, tags_text, tag_error = extract_url_range_tags(text)
@@ -135,25 +131,35 @@ def audio_command_handler(app, message):
     # Extract playlist parameters from the message
     full_string = text or message.caption or ""
     _, video_start_with, video_end_with, playlist_name, _, _, tag_error = extract_url_range_tags(full_string)
-    # Правильное вычисление video_count для отрицательных индексов
-    if video_start_with < 0 and video_end_with < 0:
-        video_count = abs(video_end_with) - abs(video_start_with) + 1
-    elif video_start_with > video_end_with:
-        video_count = abs(video_start_with - video_end_with) + 1
-    else:
-        video_count = video_end_with - video_start_with + 1
+    from URL_PARSERS.playlist_utils import range_count
+    video_count = range_count(video_start_with, video_end_with)
     
     # Checking the range limit
     if not check_playlist_range_limits(url, video_start_with, video_end_with, app, message):
         return
     
     # Note: cached_video_info=None for direct calls (no optimization available)
-    down_and_audio(app, message, url, tags, quality_key="mp3", playlist_name=playlist_name, video_count=video_count, video_start_with=video_start_with, format_override="ba", cached_video_info=None)
+    # Respect a saved audio format: "/format id 140 audio" writes "140/bestaudio"
+    # into format.txt — use that exact stream instead of the hardcoded 'ba',
+    # so the user's chosen bitrate/language (e.g. 139-1, 48k) is downloaded.
+    saved_audio_format = None
+    format_file = os.path.join(user_dir, "format.txt")
+    try:
+        if os.path.exists(format_file):
+            with open(format_file, "r", encoding="utf-8") as f:
+                saved_fmt = f.read().strip()
+            # Audio-specific format: "ID/bestaudio" set by /format id... audio
+            if saved_fmt and saved_fmt not in ("ALWAYS_ASK",) and saved_fmt.endswith("/bestaudio"):
+                saved_audio_format = saved_fmt
+    except Exception as fmt_err:
+        from HELPERS.logger import logger
+        logger.warning(f"Could not read saved audio format for user {user_id}: {fmt_err}")
+    down_and_audio(app, message, url, tags, quality_key="mp3" if saved_audio_format is None else None, playlist_name=playlist_name, video_count=video_count, video_start_with=video_start_with, format_override=saved_audio_format or "ba", cached_video_info=None)
 
 
 # /Link Command
 @app.on_message(filters.command("link") & filters.private)
-@background_handler(label="link_command")
+@background_handler(label="link_command", heavy_if=message_has_url)
 def link_command_handler(app, message):
     if not _check_access(message):
         return
@@ -161,7 +167,7 @@ def link_command_handler(app, message):
 
 # /Proxy Command
 @app.on_message(filters.command("proxy") & filters.private)
-@background_handler(label="proxy_command")
+@background_handler(label="proxy_command", heavy_if=light_only)
 def proxy_command_handler(app, message):
     if not _check_access(message, require_channel=False):
         return
@@ -170,7 +176,7 @@ def proxy_command_handler(app, message):
 
 # /Playlist Command
 @app.on_message(filters.command("playlist") & filters.private)
-@background_handler(label="playlist_command")
+@background_handler(label="playlist_command", heavy_if=light_only)
 def playlist_command(app, message):
     user_id = message.chat.id
 

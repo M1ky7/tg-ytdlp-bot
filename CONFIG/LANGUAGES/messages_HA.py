@@ -227,11 +227,11 @@ Danna maɓallin da ke ƙasa don kunna bincike na cikin layi ta hanyar @vid.
 • Matsakaicin girman fayil 1: <b>8 GB </b>
 • Matsakaicin ingancin fayil 1: <b>BA IYAKA</b>
 • Matsakaicin tsawon fayil 1: <b>BA IYAKA</b>
-• Matsakaicin adadin saukewa: <b>BA IYAKA</b>
+• Matsakaicin adadin saukewa: <b>bidiyo 100 + hotuna 250 a kowace rana</b>
 • Matsakaicin URLs a cikin saƙo ɗaya: <b>10</b> (kawai a cikin yanayin zaɓin inganci)
-• Matsakaicin abubuwan jerin bidiyo a kowane lokaci 1: <b>50</b>
-• Matsakaicin bidiyoyin TikTok a kowane lokaci 1: <b>500</b>
-• Matsakaicin hotuna a kowane lokaci 1: <b>1000</b>
+• Matsakaicin abubuwan jerin bidiyo a kowane lokaci 1: <b>10</b>
+• Matsakaicin bidiyoyin TikTok a kowane lokaci 1: <b>100</b>
+• Matsakaicin hotuna a kowane lokaci 1: <b>250</b>
 • Iyakokin ƙimar URL: <b>5/min, 60/hour, 1000/day</b>
 • Iyakar umarni: <b>20/min</b>
 • 1 Saukewa matsakaicin lokaci: <b>sa'o'i 2</b>
@@ -245,16 +245,17 @@ Danna maɓallin da ke ƙasa don kunna bincike na cikin layi ta hanyar @vid.
 • Matsakaicin girman fayil na bidiyo+rubutun ƙasa: <b>500 MB</b>
 • Matsakaicin ingancin bidiyo+rubutun ƙasa: <b>720p</b></blockquote>
 ————————————
-🚀 <b>Fa'idodin Ƙungiyar da Ake Biya (Iyaka 2️⃣x):</b>
+🚀 <b>Fa'idodin Ƙungiyar da Ake Biya (Iyaka 🔟x):</b>
 <blockquote>•  🗂 Rumbun kafofin watsa labarai masu tsari da aka tsara ta batutuwa 👍
 •  📁 Bots suna amsawa a cikin batun da kuka kira su
 •  📌 Auto pin saƙon matsayi tare da ci gaban saukewa
 •  🖼 Umarnin /img yana saukewa kafofin watsa labarai azaman kundin abubuwa 10
 • Matsakaicin girman fayil 1: <b>16 GB</b> ⬆️
-• Matsakaicin URLs a cikin saƙo ɗaya: <b>20</b> ⬆️ (kawai a cikin yanayin zaɓin inganci)
+• Matsakaicin URLs a cikin saƙo ɗaya: <b>100</b> ⬆️ (kawai a cikin yanayin zaɓin inganci)
 • Matsakaicin abubuwan jerin bidiyo a kowane lokaci 1: <b>100</b> ⬆️
 • Matsakaicin bidiyoyin TikTok a kowane lokaci 1: 1000 ⬆️
-• Matsakaicin hotuna a kowane lokaci 1: 2000 ⬆️
+• Matsakaicin hotuna a kowane lokaci 1: 2500 ⬆️
+• Matsakaicin adadin saukewa: <b>BA IYAKA</b> ⬆️
 • Iyakokin ƙimar URL: <b>10/min, 120/hour, 2000/day</b> ⬆️
 • Iyakar umarni: <b>40/min</b> ⬆️
 • 1 Saukewa matsakaicin lokaci: <b>sa'o'i 4</b> ⬆️
@@ -274,7 +275,7 @@ Danna maɓallin da ke ƙasa don kunna bincike na cikin layi ta hanyar @vid.
 • Biyan kuɗi: 💎TON ko wasu hanyoyi💲
 • Taimako: Cikakken tallafin fasaha ya haɗa</blockquote>
 ————————————
-Zaka iya ƙara bots dina zuwa ƙungiyar ku don buɗe kyauta 🔞<b>NSFW</b> kuma don ninka (x2️⃣) duk iyakoki.
+Zaka iya ƙara bots dina zuwa ƙungiyar ku don buɗe kyauta 🔞<b>NSFW</b> kuma don ninka duk iyakoki sau 10 (x🔟).
 Tuntuɓe ni idan kana son in ba ƙungiyar ku damar amfani da bots dina @iilililiiillliiliililliilliliiil
 ————————————
 💡<b>SHAWARA:</b> <blockquote>Zaka iya ba da kuɗi tare da kowane adadin abokanka (misali mutane 100) kuma ka yi siyayya 1 don dukan ƙungiya - DUK MEMBONIN ƘUNGIYA ZA SU SAMI CIKAKKIYAR DAMAR BA IYAKA ga duk ayyukan bots a cikin wannan ƙungiya don kawai <b>$0.05</b></blockquote>
@@ -1397,6 +1398,7 @@ Koyi ƙari: /playlist"""
     ALWAYS_ASK_CREATED_NEW_BOTTOM_ROW_MSG = "An ƙirƙira sabuwar layin ƙasa"
     ALWAYS_ASK_NO_VIDEOS_FOUND_IN_PLAYLIST_MSG = "Ba a sami bidiyo a lissafin waƙa ba"
     ALWAYS_ASK_VIDEO_UNAVAILABLE_MSG = "🚫 <b>This video is unavailable.</b>\nIt may have been deleted, made private, or restricted by the platform. Please try another link."
+    ALWAYS_ASK_FORMAT_UNAVAILABLE_MSG = "❌ **Tsari Ba Ya Samuwa**\n\nTsarin bidiyon da aka nema baya samuwa don wannan bidiyon."
     ALWAYS_ASK_UNSUPPORTED_URL_MSG = "URL mara tallafi"
     ALWAYS_ASK_NO_VIDEO_COULD_BE_FOUND_MSG = "Ba a iya samun bidiyo ba"
     ALWAYS_ASK_NO_VIDEO_FOUND_MSG = "Babu bidiyon da aka samu"
@@ -1694,7 +1696,7 @@ Koyi ƙari: /playlist"""
 
     PROXY_COUNTRY_SELECT_HEADER_MSG = "🌍 Zaɓi Ƙasa:"
     PROXY_COUNTRY_CLEAR_BUTTON_MSG = "❌ Share Zaɓin Ƙasa"
-    PROXY_COUNTRY_SELECTED_MSG = "✅ Ƙasar da aka zaɓa: {ƙasar} (lambar: {country_code})"
+    PROXY_COUNTRY_SELECTED_MSG = "✅ Ƙasar da aka zaɓa: {country} (lambar: {country_code})"
     PROXY_COUNTRY_PROXIES_AVAILABLE_MSG = "📊 Akwai proxies: {proxy_count} (HTTP: {http_count}, SOCKS5: {socks5_count})"
     PROXY_COUNTRY_TRY_ORDER_MSG = "🔄 Bot zai fara gwada HTTP, sannan SOCKS5"
     PROXY_COUNTRY_AUTO_ENABLED_MSG = "💡 Ana kunna wakili ta atomatik don zaɓin ƙasa"
@@ -1707,7 +1709,7 @@ Koyi ƙari: /playlist"""
 
     PROXY_COUNTRY_NOT_AVAILABLE_MSG = "❌ Proxy ba a ƙasa baya samuwa. Ka gwada wata ƙasa."
     PROXY_COUNTRY_SET_BY_COMMAND_MSG = "✅ An saita proxy: ƙasa {country} (lambar: {country_code})"
-    PROXY_COUNTRY_SELECTED_IN_MENU_MSG = "🌍 Ƙasar da aka zaɓa: {ƙasa} (lambar: {country_code})"
+    PROXY_COUNTRY_SELECTED_IN_MENU_MSG = "🌍 Ƙasar da aka zaɓa: {country} (lambar: {country_code})"
     PROXY_COUNTRY_ENABLED_FOR_COUNTRY_MSG = "✅ An ba da izinin wakili ga wannan ƙasa"
     PROXY_COUNTRY_DISABLED_FOR_COUNTRY_MSG = "⚠️ An kashe wakili (latsa ALL (AUTO) don kunnawa)"
     # MediaInfo command button texts

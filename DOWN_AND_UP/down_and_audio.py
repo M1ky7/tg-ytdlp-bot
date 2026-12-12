@@ -1,9 +1,12 @@
+from HELPERS.cookie_file import validated_cookie_options
 
 # ########################################
 # Down_and_audio function
 # ########################################
 
 import os
+import html
+import re
 from HELPERS.logger import get_log_channel
 from CONFIG.logger_msg import LoggerMsg
 import threading
@@ -13,11 +16,12 @@ import json
 import yt_dlp
 from pyrogram.errors import FloodWait
 from HELPERS.app_instance import get_app
-from HELPERS.logger import logger, send_to_logger, send_to_user, send_to_all, send_error_to_user, log_error_to_channel
+from HELPERS.logger import logger, send_to_logger, send_to_user, send_to_all, send_error_to_user, log_error_to_channel, sanitize_error_message
 from HELPERS.limitter import TimeFormatter, humanbytes, check_user
-from HELPERS.download_status import set_active_download, clear_download_start_time, check_download_timeout, start_hourglass_animation, start_cycle_progress, progress_bar, playlist_errors, playlist_errors_lock, register_download_cancel_event, unregister_download_cancel_event
+from HELPERS.download_status import acquire_download_slot, set_active_download, clear_download_start_time, check_download_timeout, start_hourglass_animation, start_cycle_progress, progress_bar, playlist_errors, playlist_errors_lock, register_download_cancel_event, unregister_download_cancel_event
 from HELPERS.safe_messeger import safe_delete_messages, safe_edit_message_text, safe_forward_messages
 from HELPERS.filesystem_hlp import sanitize_filename, sanitize_filename_strict, create_directory, check_disk_space, cleanup_user_temp_files
+from HELPERS.ytdlp_errors import should_abort_retries, is_missing_local_file, classify_retryability, is_temporary_access_block, is_user_cancelled
 from DATABASE.firebase_init import write_logs
 from URL_PARSERS.tags import generate_final_tags
 from services.stats_events import update_download_progress
@@ -25,11 +29,12 @@ from URL_PARSERS.nocookie import is_no_cookie_domain
 from URL_PARSERS.filter_check import is_no_filter_domain
 from URL_PARSERS.filter_utils import create_smart_match_filter, create_legacy_match_filter
 from URL_PARSERS.youtube import is_youtube_url, download_thumbnail
-from URL_PARSERS.thumbnail_downloader import download_thumbnail as download_universal_thumbnail
+from URL_PARSERS.thumbnail_downloader import download_thumbnail as download_universal_thumbnail, download_thumbnail_from_info
 from HELPERS.pot_helper import add_pot_to_ytdl_opts, is_age_restriction_error
 from CONFIG.limits import LimitsConfig
 from HELPERS.fallback_helper import should_fallback_to_gallery_dl
 from HELPERS.upload_guard import timed_upload, UploadAlreadyInProgressError
+from HELPERS import daily_quota
 import subprocess
 from urllib.parse import urlparse
 from PIL import Image
@@ -38,9 +43,10 @@ from CONFIG.config import Config
 from CONFIG.messages import Messages, safe_get_messages
 from COMMANDS.subtitles_cmd import is_subs_enabled, check_subs_availability, get_user_subs_auto_mode, _subs_check_cache, download_subtitles_ytdlp, is_subs_always_ask
 from COMMANDS.mediainfo_cmd import send_mediainfo_if_enabled
-from URL_PARSERS.playlist_utils import is_playlist_with_range, is_playlist_url, is_playlist_from_info_dict
+from URL_PARSERS.playlist_utils import range_indices, playlist_indices_for_range, is_playlist_with_range, is_playlist_url, is_playlist_from_info_dict
 from URL_PARSERS.normalizer import get_clean_playlist_url
-from DATABASE.cache_db import get_cached_playlist_videos, get_cached_message_ids, save_to_video_cache, save_to_playlist_cache
+from DATABASE.cache_db import get_cached_playlist_message_ids, get_cached_message_ids, save_to_video_cache, save_to_playlist_cache, remove_playlist_cache_entries
+from HELPERS.cache_repost import repost_playlist_items, repost_single
 from pyrogram.types import ReplyParameters
 from HELPERS.safe_messeger import safe_send_message
 from pyrogram import enums
@@ -172,6 +178,40 @@ def create_telegram_thumbnail(cover_path, output_path, size=320):
         logger.error(f"Error creating Telegram thumbnail: {e}")
         logger.error(f"Traceback: {traceback.format_exc()}")
         return False
+
+_THUMB_EXTS = ('.jpg', '.jpeg', '.png', '.webp')
+_THUMB_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,32}$')
+
+
+def find_item_thumbnail(folder, audio_path):
+    """Return the thumbnail yt-dlp wrote next to `audio_path` (same stem), or None.
+
+    yt-dlp names it "<stem>.<ext>" (or "<stem>.<thumb id>.<ext>" with several
+    thumbnails). Our own telegram_thumb_N.jpg / yt_thumb_* / universal_thumb* files
+    never match an audio stem, so covers of other playlist items are not picked up.
+    """
+    try:
+        stem = os.path.splitext(os.path.basename(audio_path))[0]
+        if not stem:
+            return None
+        candidates = []
+        for name in os.listdir(folder):
+            lower = name.lower()
+            if not lower.endswith(_THUMB_EXTS):
+                continue
+            base = os.path.splitext(name)[0]
+            if base == stem:
+                candidates.insert(0, name)
+            elif name.startswith(stem + ".") and _THUMB_ID_RE.match(base[len(stem) + 1:]):
+                candidates.append(name)
+        for name in candidates:
+            path = os.path.join(folder, name)
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                return path
+    except OSError:
+        pass
+    return None
+
 
 def embed_cover_audio(audio_path, cover_path, title=None, artist=None, album=None):
     """Embed cover art into any audio file via ffmpeg.
@@ -329,6 +369,10 @@ def format_audio_quality_suffix(codec_name=None, bit_rate=None):
 def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None, video_count=1, video_start_with=1, format_override=None, cookies_already_checked=False, use_proxy=False, cached_video_info=None, download_sections=None):
     # Сбрасываем кеш проверенных источников куки для новой задачи загрузки
     user_id = message.chat.id
+    from DOWN_AND_UP.always_ask_menu import _check_extract_cooldown
+    if _check_extract_cooldown(user_id, url) > 0:
+        send_error_to_user(message, safe_get_messages(user_id).ALWAYS_ASK_RECENTLY_FAILED_MSG)
+        return
     from COMMANDS.cookies_cmd import reset_checked_cookie_sources
     reset_checked_cookie_sources(user_id)
     logger.info(f"🔄 [DEBUG] Reset checked cookie sources for new audio download task for user {user_id}")
@@ -361,8 +405,11 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
     did_proxy_retry = False
     did_cookie_retry = False
     did_live_from_start_retry = False
+    did_age_retry = False  # single web_creator attempt on YouTube age-gate; bounds the recursive retry
     did_format_fallback = False
     _audio_format_fallback = None  # Set by format fallback when 'ba' is unavailable
+    did_local_file_retry = False  # single re-create-dir retry on ENOENT (issues #385, #451)
+    last_audio_error = ""  # last yt-dlp error text, used to stop retries on deterministic errors
     is_hls = False
     unknown_error_message_sent = False  # Флаг для предотвращения спама сообщений об ошибках
     down_and_audio._error_message_sent = False  # Флаг для предотвращения спама yt-dlp ошибок
@@ -375,9 +422,11 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
         user_forced_nsfw = False
     
     # Check if LINK mode is enabled - if yes, get direct link instead of downloading
+    link_mode_active = False
     try:
         from DOWN_AND_UP.always_ask_menu import get_link_mode
         if get_link_mode(user_id):
+            link_mode_active = True
             logger.info(f"LINK mode enabled for user {user_id}, getting direct link instead of downloading audio")
             
             # Import link function
@@ -400,16 +449,16 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 
                 # Form response
                 response = safe_get_messages(user_id).DIRECT_LINK_OBTAINED_MSG
-                response += safe_get_messages(user_id).TITLE_FIELD_MSG.format(title=title)
+                response += safe_get_messages(user_id).TITLE_FIELD_MSG.format(title=html.escape(str(title), quote=True))
                 if duration and duration > 0:
                     response += safe_get_messages(user_id).DURATION_FIELD_MSG.format(duration=duration)
-                response += safe_get_messages(user_id).FORMAT_FIELD_MSG.format(format_spec=format_spec)
+                response += safe_get_messages(user_id).FORMAT_FIELD_MSG.format(format_spec=html.escape(str(format_spec), quote=True))
                 
                 if video_url:
-                    response += safe_get_messages(user_id).VIDEO_STREAM_FIELD_MSG.format(video_url=video_url)
+                    response += safe_get_messages(user_id).VIDEO_STREAM_FIELD_MSG.format(video_url=html.escape(str(video_url), quote=True))
                 
                 if audio_url:
-                    response += safe_get_messages(user_id).AUDIO_STREAM_FIELD_MSG.format(audio_url=audio_url)
+                    response += safe_get_messages(user_id).AUDIO_STREAM_FIELD_MSG.format(audio_url=html.escape(str(audio_url), quote=True))
                 
                 if not video_url and not audio_url:
                     response += safe_get_messages(user_id).DOWN_UP_FAILED_STREAM_LINKS_MSG
@@ -428,7 +477,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 error_msg = result.get('error', 'Unknown error')
                 app.send_message(
                     user_id,
-                    safe_get_messages(user_id).DOWN_UP_ERROR_GETTING_LINK_MSG.format(error_msg=error_msg),
+                    safe_get_messages(user_id).DOWN_UP_ERROR_GETTING_LINK_MSG.format(error_msg=html.escape(sanitize_error_message(str(error_msg)), quote=True)),
                     reply_parameters=ReplyParameters(message_id=message.id),
                     parse_mode=enums.ParseMode.HTML
                 )
@@ -438,7 +487,9 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
             return
     except Exception as e:
         logger.error(f"Error checking LINK mode for user {user_id}: {e}")
-        # Continue with normal download if LINK mode check fails
+        # Do not start a download after a failure while handling LINK mode.
+        if link_mode_active:
+            return
     
     # We define a playlist not only by the number of videos, but also by the presence of a range in the URL
     original_text = message.text or message.caption or ""
@@ -475,42 +526,22 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 auto_range_added = True
                 logger.info(f"🔍 [DEBUG] Auto-range added detected for playlist URL: {url}")
     
-    # Определяем, нужен ли обратный порядок (когда start > end)
-    # Для отрицательных индексов: -1 до -7 означает обратный порядок (7, 6, 5, 4, 3, 2, 1)
+    # Indices in the order the user asked for; from-the-end indices resolved ONCE
+    # (see playlist_indices_for_range) so cache, download loop and cache save agree.
     is_reverse_order = False
     has_negative_indices = False
-    if is_playlist and video_start_with is not None and video_end_with is not None:
-        # Если оба отрицательные, всегда используем обратный порядок
-        if video_start_with < 0 and video_end_with < 0:
-            is_reverse_order = True
-            has_negative_indices = True
-        # Если start > end, это обратный порядок
-        elif video_start_with > video_end_with:
-            is_reverse_order = True
-    
-    # Формируем список индексов с учетом обратного порядка
-    # Для отрицательных индексов нужно будет преобразовать их в положительные после получения общего количества видео
     if is_playlist:
-        if has_negative_indices:
-            # Для отрицательных индексов сначала создаем список с отрицательными значениями
-            # Позже преобразуем их в положительные после получения общего количества видео
-            # -1 до -7 означает: качать в порядке 7, 6, 5, 4, 3, 2, 1 (от последнего к первому)
-            if abs(video_start_with) < abs(video_end_with):
-                # -1 до -7: создаем список [-1, -2, -3, -4, -5, -6, -7]
-                requested_indices = list(range(video_start_with, video_end_with - 1, -1))
-            else:
-                # -7 до -1: создаем список [-7, -6, -5, -4, -3, -2, -1]
-                requested_indices = list(range(video_start_with, video_end_with + 1, 1))
-        elif is_reverse_order:
-            # Для обратного порядка: от start до end включительно в обратном порядке
-            requested_indices = list(range(video_start_with, video_end_with - 1, -1))
-        else:
-            # Для прямого порядка: от start до end включительно
-            requested_indices = list(range(video_start_with, video_start_with + video_count))
+        requested_indices = playlist_indices_for_range(
+            video_start_with, video_end_with, url, user_id, cookies_already_checked, use_proxy)
+        if not requested_indices:
+            requested_indices = range_indices(video_start_with, video_end_with)
+        has_negative_indices = any(i < 0 for i in requested_indices)
+        is_reverse_order = len(requested_indices) > 1 and requested_indices[0] > requested_indices[-1]
     else:
         requested_indices = []
     playlist_indices_all = requested_indices[:] if requested_indices else []
-    use_range_download = is_playlist and any(idx < 0 for idx in requested_indices)
+    # still-negative indices (playlist length unknown) go to yt-dlp one by one
+    use_range_download = is_playlist and has_negative_indices
     cached_videos = {}
     uncached_indices = []
     if quality_key and is_playlist:
@@ -527,10 +558,10 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
         elif not is_subs_always_ask(user_id):
             # Check if content is NSFW - if so, skip cache lookup
             from HELPERS.porn import is_porn
-            is_nsfw = is_porn(url, "", "", None) or user_forced_nsfw
-            logger.info(f"[FALLBACK] is_porn check for {url}: {is_porn(url, '', '', None)}, user_forced_nsfw: {user_forced_nsfw}, final is_nsfw: {is_nsfw}")
+            is_nsfw = user_forced_nsfw or is_porn(url, "", "", None)
+            logger.info(f"[FALLBACK] cache NSFW check for {url}: forced={user_forced_nsfw}, is_nsfw={is_nsfw}")
             if not is_nsfw:
-                cached_videos = get_cached_playlist_videos(get_clean_playlist_url(url), quality_key, requested_indices)
+                cached_videos = get_cached_playlist_message_ids(get_clean_playlist_url(url), quality_key, requested_indices)
                 uncached_indices = [i for i in requested_indices if i not in cached_videos]
             else:
                 logger.info(f"down_and_audio: skipping cache lookup for NSFW playlist content (url={url})")
@@ -538,6 +569,12 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 uncached_indices = requested_indices
         else:
             logger.info(f"[AUDIO CACHE] Skipping cache check for playlist because Always Ask mode is enabled: url={url}, quality={quality_key}")
+            cached_videos = {}
+            uncached_indices = requested_indices
+        # A reverse range never replays from the cache: a partial replay reorders
+        # delivery (cached items arrive first) and a stale full replay still
+        # forwards item by item — download the whole range in the requested order.
+        if is_reverse_order:
             cached_videos = {}
             uncached_indices = requested_indices
         # First, repost the cached ones (skip if send_as_file is enabled)
@@ -548,48 +585,20 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
             send_as_file = user_args.get("send_as_file", False)
             
             if not send_as_file:
-                for index in requested_indices:
-                    if index in cached_videos:
-                        try:
-                            # Determine the correct log channel based on content type
-                            from HELPERS.porn import is_porn
-                            is_nsfw = is_porn(url, "", "", None) or user_forced_nsfw
-                            logger.info(f"[FALLBACK] is_porn check for {url}: {is_porn(url, '', '', None)}, user_forced_nsfw: {user_forced_nsfw}, final is_nsfw: {is_nsfw}")
-                            is_private_chat = getattr(message.chat, "type", None) == enums.ChatType.PRIVATE
-                            is_paid = is_nsfw and is_private_chat
-                            
-                            # Get the correct log channel for reposting
-                            if is_paid:
-                                from_chat_id = get_log_channel("video", paid=True)
-                            elif is_nsfw:
-                                from_chat_id = get_log_channel("video", nsfw=True)
-                            else:
-                                from_chat_id = get_log_channel("video")
-                            
-                            # Verify we're reposting from a valid log channel
-                            valid_channels = [
-                                get_log_channel("video"),
-                                get_log_channel("video", nsfw=True),
-                                get_log_channel("video", paid=True)
-                            ]
-                            if from_chat_id not in valid_channels:
-                                logger.error(f"CRITICAL: Attempting to repost from wrong channel {from_chat_id}")
-                                continue
-                            
-                            logger.info(f"[AUDIO CACHE] Reposting audio {index} from channel {from_chat_id} to user {user_id}, message_id={cached_videos[index]}")
-                            forward_kwargs = {
-                                'chat_id': user_id,
-                                'from_chat_id': from_chat_id,
-                                'message_ids': [cached_videos[index]]
-                            }
-                            # Only apply thread_id in groups/channels, not in private chats
-                            if getattr(message.chat, "type", None) != enums.ChatType.PRIVATE:
-                                thread_id = getattr(message, 'message_thread_id', None)
-                                if thread_id:
-                                    forward_kwargs['message_thread_id'] = thread_id
-                            app.forward_messages(**forward_kwargs)
-                        except Exception as e:
-                            logger.error(f"down_and_audio: error reposting cached audio index={index}: {e}")
+                # cached content always lives in the regular channel (NSFW/PAID is never cached)
+                thread_id = None
+                if getattr(message.chat, "type", None) != enums.ChatType.PRIVATE:
+                    thread_id = getattr(message, 'message_thread_id', None)
+                stale, undelivered = repost_playlist_items(app, user_id, get_log_channel("video"), requested_indices,
+                                                           cached_videos, thread_id=thread_id)
+                if stale:
+                    remove_playlist_cache_entries(get_clean_playlist_url(url), quality_key, stale)
+                if undelivered:
+                    for index in undelivered:
+                        cached_videos.pop(index, None)
+                    uncached_indices = [i for i in requested_indices if i not in cached_videos]
+                for _ in cached_videos:
+                    daily_quota.record(message, daily_quota.VIDEO, cached=True)
             else:
                 # If send_as_file is enabled, treat all indices as uncached
                 logger.info(f"[AUDIO CACHE] send_as_file enabled for user {user_id}, skipping cache repost for playlist")
@@ -598,7 +607,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 app.send_message(user_id, safe_get_messages(user_id).PLAYLIST_CACHE_SENT_MSG.format(cached=len(cached_videos), total=len(requested_indices)), reply_parameters=ReplyParameters(message_id=message.id))
                 send_to_logger(message, LoggerMsg.PLAYLIST_AUDIO_SENT_FROM_CACHE.format(quality=quality_key, user_id=user_id))
                 return
-            else:
+            elif cached_videos:
                 app.send_message(user_id, safe_get_messages(user_id).CACHE_PARTIAL_MSG.format(cached=len(cached_videos), total=len(requested_indices)), reply_parameters=ReplyParameters(message_id=message.id))
         elif cached_videos:
             logger.info("[AUDIO CACHE] Skipping partial cache replay for negative range to avoid duplicate downloads")
@@ -616,8 +625,8 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
         elif not is_subs_always_ask(user_id):
             # Check if content is NSFW - if so, skip cache lookup
             from HELPERS.porn import is_porn
-            is_nsfw = is_porn(url, "", "", None) or user_forced_nsfw
-            logger.info(f"[FALLBACK] is_porn check for {url}: {is_porn(url, '', '', None)}, user_forced_nsfw: {user_forced_nsfw}, final is_nsfw: {is_nsfw}")
+            is_nsfw = user_forced_nsfw or is_porn(url, "", "", None)
+            logger.info(f"[FALLBACK] cache NSFW check for {url}: forced={user_forced_nsfw}, is_nsfw={is_nsfw}")
             if not is_nsfw:
                 cached_ids = get_cached_message_ids(url, quality_key)
             else:
@@ -634,50 +643,19 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
             send_as_file = user_args.get("send_as_file", False)
             
             if not send_as_file:
-                try:
-                    # Determine the correct log channel based on content type
-                    # is_nsfw already determined above
-                    is_private_chat = getattr(message.chat, "type", None) == enums.ChatType.PRIVATE
-                    is_paid = is_nsfw and is_private_chat
-                    
-                    # Get the correct log channel for reposting
-                    if is_paid:
-                        from_chat_id = get_log_channel("video", paid=True)
-                    elif is_nsfw:
-                        from_chat_id = get_log_channel("video", nsfw=True)
-                    else:
-                        from_chat_id = get_log_channel("video")
-                    
-                    # Verify we're reposting from a valid log channel
-                    valid_channels = [
-                        get_log_channel("video"),
-                        get_log_channel("video", nsfw=True),
-                        get_log_channel("video", paid=True)
-                    ]
-                    if from_chat_id not in valid_channels:
-                        logger.error(f"CRITICAL: Attempting to repost from wrong channel {from_chat_id}")
-                        raise Exception("Wrong channel for repost")
-                    
-                    logger.info(f"[AUDIO CACHE] Reposting audio from channel {from_chat_id} to user {user_id}, message_ids={cached_ids}")
-                    forward_kwargs = {
-                        'chat_id': user_id,
-                        'from_chat_id': from_chat_id,
-                        'message_ids': cached_ids
-                    }
-                    # Only apply thread_id in groups/channels, not in private chats
-                    if getattr(message.chat, "type", None) != enums.ChatType.PRIVATE:
-                        thread_id = getattr(message, 'message_thread_id', None)
-                        if thread_id:
-                            forward_kwargs['message_thread_id'] = thread_id
-                    app.forward_messages(**forward_kwargs)
+                # cached content always lives in the regular channel (NSFW/PAID is never cached)
+                thread_id = None
+                if getattr(message.chat, "type", None) != enums.ChatType.PRIVATE:
+                    thread_id = getattr(message, 'message_thread_id', None)
+                reposted, stale = repost_single(app, user_id, get_log_channel("video"), cached_ids, thread_id=thread_id)
+                if reposted:
+                    daily_quota.record(message, daily_quota.VIDEO, cached=True)
                     app.send_message(user_id, safe_get_messages(user_id).AUDIO_SENT_FROM_CACHE_MSG, reply_parameters=ReplyParameters(message_id=message.id))
                     send_to_logger(message, LoggerMsg.AUDIO_SENT_FROM_CACHE.format(quality=quality_key, user_id=user_id))
                     return
-                except Exception as e:
-                    logger.error(f"Error reposting audio from cache: {e}")
+                if stale:
+                    # the cached messages are gone from the log channel: drop the entry and download
                     save_to_video_cache(url, quality_key, [], clear=True)
-                    # Don't show error message if we successfully got audio from cache
-                    # The audio was already sent successfully in the try block
             else:
                 # If send_as_file is enabled, skip cache repost and continue with download
                 logger.info(f"[AUDIO CACHE] send_as_file enabled for user {user_id}, skipping cache repost for single audio")
@@ -696,6 +674,22 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
     audio_files = []
     # Per-user cancel event: /clean sets this to abort the download
     _cancel_ev = register_download_cancel_event(user_id)
+    # Download directory registered as in use for this task's lifetime (#385, #451)
+    _registered_download_dir = None
+    _request_failed = False
+    _delivery_confirmed = False
+    # Take the user's download slot right before the try whose finally releases it
+    # (set_active_download(False)); nothing can return in between, so it cannot leak.
+    # Taken atomically with the limit check (see acquire_download_slot).
+    if not acquire_download_slot(user_id, is_playlist=is_playlist):
+        unregister_download_cancel_event(user_id, _cancel_ev)
+        logger.info(f"Download limit reached for user {user_id}: not starting audio {url}")
+        try:
+            safe_send_message(user_id, safe_get_messages(user_id).AUDIO_WAIT_MSG,
+                              reply_parameters=ReplyParameters(message_id=message.id))
+        except Exception as _wait_err:
+            logger.debug(f"Could not send the wait notice: {_wait_err}")
+        return None
     try:
         # Check if there is a saved waiting time
         from HELPERS.safe_messeger import read_flood_wait_remaining, _write_flood_wait_file
@@ -789,11 +783,27 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 user_folder = os.path.abspath(os.path.join("users", str(user_id)))
 
 
+        # Register the directory as in use for the whole task (issues #385, #451):
+        # video and audio of the same URL share downloads/<url>, and a user may
+        # run several downloads at once; nobody may pre-clean or rmtree it now.
+        from HELPERS.filesystem_hlp import acquire_download_dir, release_download_dir, is_directory_protected, fork_download_dir_if_busy
+        _other_users_of_dir = acquire_download_dir(user_folder)
+        # A second task on the same URL (double tap / two qualities in a row) must not
+        # share the outtmpl with the first one: it would hit "[Errno 2]" when the sibling
+        # renames the .part away (DE 2026-12-01). Busy directory -> own sibling directory.
+        user_folder = fork_download_dir_if_busy(user_folder, _other_users_of_dir)
+        _registered_download_dir = user_folder
+
         # Pre-cleanup: remove all media files from unique download directory before starting
         try:
-            logger.info(f"Pre-cleanup: removing old media files from unique directory {user_folder}")
-            if os.path.exists(user_folder):
+            if _other_users_of_dir > 0 or os.path.exists(os.path.join(user_folder, "do_not_delete_me")):
+                logger.warning(f"Skipping pre-cleanup: directory {user_folder} is used by another in-flight download")
+            elif os.path.exists(user_folder):
+                logger.info(f"Pre-cleanup: removing old media files from unique directory {user_folder}")
                 for root, dirs, files in os.walk(user_folder):
+                    # Never descend into directories of other in-flight downloads
+                    # (user_folder may be the users/<id> fallback root).
+                    dirs[:] = [d for d in dirs if not is_directory_protected(os.path.join(root, d))]
                     for file in files:
                         file_path = os.path.join(root, file)
                         try:
@@ -1081,8 +1091,15 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
 
         def try_download_audio(url, current_index):
             messages = safe_get_messages(message.chat.id)
-            nonlocal current_total_process, did_cookie_retry, did_proxy_retry, did_live_from_start_retry, did_format_fallback, _audio_format_fallback, is_hls, is_reverse_order, current_playlist_items_override, use_range_download, range_entries_metadata, unknown_error_message_sent, download_sections
+            nonlocal current_total_process, did_cookie_retry, did_proxy_retry, did_live_from_start_retry, did_age_retry, did_format_fallback, _audio_format_fallback, is_hls, is_reverse_order, current_playlist_items_override, use_range_download, range_entries_metadata, unknown_error_message_sent, download_sections
+            nonlocal did_local_file_retry, last_audio_error
             download_format = _audio_format_fallback or format_override or 'ba'
+            # (Re)create the download directory right before yt-dlp starts so a
+            # directory removed by a cleanup race is restored (issue #451).
+            try:
+                os.makedirs(user_folder, exist_ok=True)
+            except OSError as mk_err:
+                logger.error(f"Failed to create audio download directory {user_folder}: {mk_err}")
             
             # Get user's audio format preference from args_cmd
             from COMMANDS.args_cmd import get_user_ytdlp_args
@@ -1119,11 +1136,19 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
             # Note: download_sections already handles trimming, so we don't need FFmpegVideoConvertor
             # with postprocessor_args (which is not supported anyway)
             # The trimming will be done by download_sections, then we extract audio
-            postprocessors = [{
-                'key': 'FFmpegExtractAudio',
-                'preferredcodec': audio_format,
-                'preferredquality': '192',
-            }]
+            # When the user pinned an exact audio stream (/format id 139-1 audio ->
+            # format_override like "139-1/bestaudio"), do not re-encode to 192k MP3:
+            # copy the chosen stream as-is so its own bitrate/codec is kept.
+            _pinned_audio_stream = bool(format_override and format_override != 'ba')
+            if _pinned_audio_stream:
+                audio_format = None  # skip FFmpegExtractAudio below
+            postprocessors = []
+            if not _pinned_audio_stream:
+                postprocessors.append({
+                    'key': 'FFmpegExtractAudio',
+                    'preferredcodec': audio_format,
+                    'preferredquality': '192',
+                })
             
             if trim_start_time and trim_end_time:
                 logger.info(f"[TRIM AUDIO] Using download_sections for trimming: {download_sections}")
@@ -1152,6 +1177,8 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                # outtmpl will be set later with sanitized title
                 # Disabled restrictfilenames to preserve Unicode filenames (Arabic, Persian, CJK, etc.)
                 'restrictfilenames': False,
+                'windowsfilenames': True,
+                'trim_file_name': 100,
                'progress_hooks': [progress_hook],
                'extractor_args': {
                   'generic': {
@@ -1237,7 +1264,8 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 user_args_copy.pop('ignoreerrors', None)
                 # embed_thumbnail is already handled via EmbedThumbnail postprocessor above
                 user_args_copy.pop('embed_thumbnail', None)
-                ytdl_opts.update(user_args_copy)
+                from COMMANDS.args_cmd import merge_user_ytdlp_args
+                merge_user_ytdlp_args(ytdl_opts, user_args_copy, skip=('playlist_items',))
             
             # Only use ignoreerrors if user explicitly enabled it via /args
             ytdl_opts['ignoreerrors'] = ignore_errors
@@ -1316,7 +1344,8 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                             proxy_url = f"http://{proxy_config['ip']}:{proxy_config['port']}"
                     
                     ytdl_opts['proxy'] = proxy_url
-                    logger.info(f"Force using proxy for audio download: {proxy_url}")
+                    # endpoint only: proxy_url may carry the proxy login and password
+                    logger.info(f"Force using proxy for audio download: {proxy_config.get('type')}://{proxy_config.get('ip')}:{proxy_config.get('port')}")
                 else:
                     logger.warning("Proxy requested but proxy configuration is incomplete")
             else:
@@ -1348,8 +1377,10 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
             # match_filter will be added later for domain filtering only
 
             try:
-                with yt_dlp.YoutubeDL(ytdl_opts) as ydl:
+                with yt_dlp.YoutubeDL(validated_cookie_options(ytdl_opts)) as ydl:
                     info_dict = ydl.extract_info(url, download=False)
+                if not info_dict:
+                    raise yt_dlp.utils.DownloadError("[audio_metadata] Extractor returned no media information")
                 # Normalize info_dict to dict
                 if isinstance(info_dict, list):
                     info_dict = (info_dict[0] if len(info_dict) > 0 else {})
@@ -1357,12 +1388,22 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                     entries = info_dict["entries"]
                     if len(entries) > 1 and not current_playlist_items_override:  # If the video in the playlist is more than one
                         actual_index = current_index - 1  # -1 because indexes in entries start from 0
-                        if 0 <= actual_index < len(entries):
+                        if 0 <= actual_index < len(entries) and entries[actual_index] is not None:
                             info_dict = entries[actual_index]
                         else:
-                            raise Exception(f"Audio index {actual_index + 1} out of range (total {len(entries)})")
+                            # A command range can name positions the playlist does not
+                            # have (/audio -100-1 on a shorter list) and yt-dlp returns
+                            # an empty entry there: skip the slot like the video loop
+                            # (NO_VIDEOS_SKIP) instead of aborting the whole playlist.
+                            logger.info(f"[AUDIO RANGE] No entry at index {current_index} (entries={len(entries)}), skipping")
+                            send_error_to_user(message, safe_get_messages(user_id).DOWN_UP_NO_CONTENT_FOUND_MSG.format(index=original_playlist_index))
+                            return "SKIP"
                     else:
                         # If there is only one video in the playlist, just download it
+                        if not entries or entries[0] is None:
+                            logger.info(f"[AUDIO RANGE] Empty single entry at index {current_index}, skipping")
+                            send_error_to_user(message, safe_get_messages(user_id).DOWN_UP_NO_CONTENT_FOUND_MSG.format(index=original_playlist_index))
+                            return "SKIP"
                         info_dict = entries[0]  # Just take the first video
                 
                 # Check if this is a live stream and handle it if detection is disabled
@@ -1385,7 +1426,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 logger.info(f"MANUAL sanitization: '{original_title}' -> '{sanitized_title}'")
                 
                 # Set filename using literal sanitized title in outtmpl
-                ytdl_opts['outtmpl'] = os.path.join(user_folder, f"{sanitized_title}.%(ext)s")
+                ytdl_opts['outtmpl'] = os.path.join(user_folder, f"{sanitized_title.replace(chr(37), chr(37) * 2)}.%(ext)s")
                 logger.info(f"Set outtmpl to use literal filename: {sanitized_title}.%(ext)s")
                 
                 # Original title already saved above for caption
@@ -1416,6 +1457,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 last_download_error = None
                 try:
                     def download_operation(opts):
+                        os.makedirs(user_folder, exist_ok=True)
                         messages = safe_get_messages(user_id)
                         
                         # Если используется прокси и HLS - добавляем таймаут для быстрого прерывания
@@ -1464,7 +1506,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                             timeout_thread = threading.Thread(target=timeout_handler, daemon=True)
                             timeout_thread.start()
                         
-                        with yt_dlp.YoutubeDL(opts) as ydl:
+                        with yt_dlp.YoutubeDL(validated_cookie_options(opts)) as ydl:
                             if is_hls and opts.get('proxy'):
                                 try:
                                     # Запускаем скачивание в отдельном потоке для возможности прерывания
@@ -1484,11 +1526,11 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                                     if hls_403_detected.is_set():
                                         # Try to find downloaded audio file on disk before aborting
                                         try:
-                                            if os.path.exists(user_dir_name):
-                                                files = os.listdir(user_dir_name)
+                                            if os.path.exists(user_folder):
+                                                files = os.listdir(user_folder)
                                                 audio_files = [f for f in files if f.endswith(('.mp3', '.m4a', '.aac', '.ogg', '.wav', '.flac', '.opus', '.part'))]
                                                 # Filter out .part files that are still being downloaded
-                                                non_part_files = [f for f in audio_files if not f.endswith('.part') or (f.endswith('.part') and os.path.getsize(os.path.join(user_dir_name, f)) > 512*1024)]  # Keep .part files larger than 512KB
+                                                non_part_files = [f for f in audio_files if not f.endswith('.part') or (f.endswith('.part') and os.path.getsize(os.path.join(user_folder, f)) > 512*1024)]  # Keep .part files larger than 512KB
                                                 if non_part_files:
                                                     logger.warning(f"HLS 403 error detected, but found downloaded audio file(s): {non_part_files[0]}, continuing processing")
                                                     return info_dict
@@ -1521,8 +1563,8 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                         if result is True and info_dict is None:
                             # Try to find downloaded audio file on disk
                             try:
-                                if os.path.exists(user_dir_name):
-                                    allfiles = os.listdir(user_dir_name)
+                                if os.path.exists(user_folder):
+                                    allfiles = os.listdir(user_folder)
                                     # Look for audio files
                                     audio_files = [f for f in allfiles if f.endswith(('.mp3', '.m4a', '.aac', '.ogg', '.wav', '.flac', '.opus')) and not f.endswith('.part')]
                                     if audio_files:
@@ -1530,7 +1572,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                                         # info_dict will be populated later when searching for file
                                         # Just continue to the file search logic below
                                     else:
-                                        logger.warning(f"No audio files found after HLS 403 error recovery in {user_dir_name}")
+                                        logger.warning(f"No audio files found after HLS 403 error recovery in {user_folder}")
                             except Exception as check_e:
                                 logger.debug(f"Error checking for audio files after HLS 403 recovery: {check_e}")
                 except Exception as proxy_error:
@@ -1572,7 +1614,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                     if result is None:
                         # Use the actual download error instead of generic proxy message
                         real_error = last_download_error if last_download_error else "Audio download failed"
-                        raise Exception(real_error)
+                        raise yt_dlp.utils.DownloadError(real_error)
                 
                 try:
                     full_bar = "🟩" * 10
@@ -1601,6 +1643,14 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                     cycle_thread.join(timeout=1)
                 
                 error_text = str(e)
+                last_audio_error = error_text
+                # /clean during a download aborts the progress hook with
+                # "Download cancelled by user (/clean)": the user's own request,
+                # not a failure — no retries, no error message (log audit 2026-12-03).
+                if is_user_cancelled(error_text):
+                    logger.info(f"[CANCEL] Audio download of {url} aborted by /clean (user request), skipping item")
+                    down_and_audio._error_message_sent = True
+                    return None
                 logger.error(f"DownloadError: {error_text}")
                 
                 # Fallback: if 'ba' (best audio) format is not available, retry with
@@ -1676,8 +1726,8 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                     if "conversion failed" in error_lower:
                         # Try to find downloaded audio file on disk before sending error
                         try:
-                            if os.path.exists(user_dir_name):
-                                files = os.listdir(user_dir_name)
+                            if os.path.exists(user_folder):
+                                files = os.listdir(user_folder)
                                 audio_files = [f for f in files if f.endswith(('.mp3', '.m4a', '.aac', '.ogg', '.wav', '.flac', '.opus'))]
                                 if audio_files:
                                     logger.info(f"Found audio file(s) despite conversion error: {audio_files[0]}, continuing processing")
@@ -1688,7 +1738,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                         
                         # Only send error if no file found
                         postprocessing_message = (
-                            safe_get_messages(user_id).AUDIO_FILE_PROCESSING_ERROR_INVALID_CHARS_MSG +
+                            safe_get_messages(user_id).FILE_PROCESSING_ERROR_POSTPROCESS_MSG +
                             "**Possible causes:**\n"
                             "• Audio format conversion failed\n"
                             "• Corrupted or incomplete download\n"
@@ -1706,8 +1756,8 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                     elif "error opening output files" in error_lower:
                         # Try to find downloaded audio file on disk before sending error
                         try:
-                            if os.path.exists(user_dir_name):
-                                files = os.listdir(user_dir_name)
+                            if os.path.exists(user_folder):
+                                files = os.listdir(user_folder)
                                 audio_files = [f for f in files if f.endswith(('.mp3', '.m4a', '.aac', '.ogg', '.wav', '.flac', '.opus'))]
                                 if audio_files:
                                     logger.info(f"Found audio file(s) despite output file error: {audio_files[0]}, continuing processing")
@@ -1718,7 +1768,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                         
                         # Only send error if no file found
                         postprocessing_message = (
-                            safe_get_messages(user_id).AUDIO_FILE_PROCESSING_ERROR_INVALID_CHARS_MSG +
+                            safe_get_messages(user_id).FILE_PROCESSING_ERROR_POSTPROCESS_MSG +
                             "**Solutions:**\n"
                             "• Try downloading again - the system will use a safer filename\n"
                             "• If the problem persists, the audio title may contain unsupported characters\n"
@@ -1733,8 +1783,8 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 if "Postprocessing" in error_text and "Invalid argument" in error_text:
                     # Try to find downloaded audio file on disk before sending error
                     try:
-                        if os.path.exists(user_dir_name):
-                            files = os.listdir(user_dir_name)
+                        if os.path.exists(user_folder):
+                            files = os.listdir(user_folder)
                             audio_files = [f for f in files if f.endswith(('.mp3', '.m4a', '.aac', '.ogg', '.wav', '.flac', '.opus'))]
                             if audio_files:
                                 logger.info(f"Found audio file(s) despite invalid argument error: {audio_files[0]}, continuing processing")
@@ -1764,8 +1814,8 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 if "bytes read," in error_text and "more expected" in error_text:
                     logger.warning(f"Incomplete audio download detected (network interruption): {error_text}")
                     try:
-                        if os.path.exists(user_dir_name):
-                            _files = os.listdir(user_dir_name)
+                        if os.path.exists(user_folder):
+                            _files = os.listdir(user_folder)
                             _audio_files = [f for f in _files if f.endswith(('.mp3', '.m4a', '.aac', '.ogg', '.wav', '.flac', '.opus'))]
                             if _audio_files and info_dict:
                                 logger.info("Partial audio download exists on disk, attempting to continue")
@@ -1797,9 +1847,26 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                                 return info_dict
                             except Exception as _rename_err:
                                 logger.error(f"Manual audio rename also failed: {_rename_err}")
-                    logger.error(f"Audio file rename error, retrying with next attempt: {error_text}")
+
+                # Local ENOENT on the download directory ("unable to open for
+                # writing", "Unable to rename file": the directory or .part file
+                # vanished mid-download). Re-create the directory and retry
+                # ONCE; afterwards the error is terminal (issues #385, #451).
+                if is_missing_local_file(error_text) and (
+                    "unable to open for writing" in error_text.lower()
+                    or "unable to rename file" in error_text.lower()
+                ):
+                    logger.warning(f"Audio file vanished during download (dir={os.path.abspath(user_folder)}, dir_exists={os.path.isdir(user_folder)}): {error_text[:300]}")
+                    if not did_local_file_retry:
+                        did_local_file_retry = True
+                        local_retry_result = try_download_audio(url, current_index)
+                        if local_retry_result is not None:
+                            return local_retry_result
+                        return None
                     from HELPERS.logger import log_error_to_channel
-                    log_error_to_channel(message, f"Audio file rename error: {error_text[:300]}", url)
+                    log_error_to_channel(message, f"Audio local file error after retry (dir={os.path.abspath(user_folder)}): {error_text[:300]}", url)
+                    from HELPERS.logger import sanitize_error_message
+                    send_error_to_user(message, safe_get_messages(user_id).AUDIO_DOWNLOAD_FAILED_MSG.format(error=sanitize_error_message(error_text)))
                     return None
 
                 # Auto-fallback to gallery-dl (/img) for all supported errors
@@ -1821,8 +1888,9 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                         try:
                             # Check if content is NSFW for fallback
                             from HELPERS.porn import is_porn
-                            is_nsfw = is_porn(url, "", "", None) or user_forced_nsfw
-                            logger.info(f"[FALLBACK] is_porn check for {url}: {is_porn(url, '', '', None)}, user_forced_nsfw: {user_forced_nsfw}, final is_nsfw: {is_nsfw}")
+                            _url_nsfw = is_porn(url, "", "", None)
+                            is_nsfw = _url_nsfw or user_forced_nsfw
+                            logger.info(f"[FALLBACK] is_porn check for {url}: {_url_nsfw}, user_forced_nsfw: {user_forced_nsfw}, final is_nsfw: {is_nsfw}")
                             
                             # ЖЕСТКО: Используем сохраненный оригинальный текст с диапазоном
                             logger.info(f"[FALLBACK DEBUG] Using saved original_message_text: {original_message_text}")
@@ -1903,8 +1971,12 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                     elif is_youtube_geo_error(error_text):
                         logger.info(f"Geo-error detected in audio but proxy retry already attempted, skipping")
                     
-                    # Age restriction retry с web_creator client
-                    if is_age_restriction_error(error_text):
+                    # Age restriction retry с web_creator client.
+                    # try_download_audio re-enters its own DownloadError handler below; without a
+                    # one-shot guard a video that stays age-gated recursed until RecursionError
+                    # (observed 2026-12-02: 939 nested retries in 12 min, then crash).
+                    if is_age_restriction_error(error_text) and not did_age_retry:
+                        did_age_retry = True
                         logger.info(f"YouTube age restriction detected in audio download for user {user_id}, attempting retry with web_creator client")
                         try:
                             import threading
@@ -1978,13 +2050,19 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                         error_description = "Sign in required - cookies needed"
                         # Автоматический rotate IP при SIGN_IN_REQUIRED
                         try:
-                            from services.system_service import rotate_ip
-                            logger.warning(f"Auto-rotating IP due to SIGN_IN_REQUIRED error for user {user_id}")
-                            rotate_result = rotate_ip()
-                            if rotate_result.get("status") == "ok":
-                                logger.info(f"IP rotated successfully: IPv4={rotate_result.get('ipv4')}, IPv6={rotate_result.get('ipv6')}")
+                            from HELPERS.warp_tunnel import enabled as _warp_per_task
+                            if _warp_per_task():
+                                # every task already runs on its own fresh WARP egress; restarting
+                                # the shared tunnel would only break other users' downloads
+                                logger.warning(f"SIGN_IN_REQUIRED for user {user_id}: the next task gets a new WARP egress")
                             else:
-                                logger.error(f"Failed to auto-rotate IP: {rotate_result.get('message')}")
+                                from services.system_service import rotate_ip
+                                logger.warning(f"Auto-rotating IP due to SIGN_IN_REQUIRED error for user {user_id}")
+                                rotate_result = rotate_ip()
+                                if rotate_result.get("status") == "ok":
+                                    logger.info(f"IP rotated successfully: IPv4={rotate_result.get('ipv4')}, IPv6={rotate_result.get('ipv6')}")
+                                else:
+                                    logger.error(f"Failed to auto-rotate IP: {rotate_result.get('message')}")
                         except Exception as rotate_error:
                             logger.error(f"Error during auto-rotate IP: {rotate_error}")
                     elif "No video formats found" in error_text:
@@ -2020,6 +2098,15 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                     elif "Network error" in error_text:
                         error_code = "NETWORK_ERROR"
                         error_description = "Network connection failed"
+                    elif "not made this video available in your country" in error_text.lower():
+                        # Geo-block (parity with the video path): the allowed-
+                        # countries list in the message used to end up as
+                        # UNKNOWN_ERROR with cookie advice.
+                        error_code = "GEO_RESTRICTED"
+                        error_description = (
+                            "This video is not available in the bot's country. "
+                            "Enable proxy (/proxy) so the bot can try proxies from other countries."
+                        )
                     elif "unable to open for writing" in error_text.lower():
                         # Output directory disappeared mid-download (cleanup
                         # race) — parity with the video path (issue #451).
@@ -2052,6 +2139,34 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                             "• Check if ffmpeg is properly installed"
                         )
                     
+                    # Deterministic permanent errors (deleted/private video,
+                    # empty download, premiere pending, members-only, geo/age
+                    # restrictions): "site not supported / add a cookie"
+                    # advice is misleading — send the same localized message
+                    # the video path and Always Ask menu use (parity with
+                    # _ASK_ERROR_CATEGORY_MESSAGES, issues #373/#479/#403).
+                    from HELPERS.ytdlp_errors import audio_error_ask_category
+                    _ask_category = audio_error_ask_category(error_text, url)
+                    if _ask_category:
+                        from DOWN_AND_UP.always_ask_menu import _ask_error_message
+                        _ask_msg = _ask_error_message(user_id, _ask_category)
+                        if _ask_msg:
+                            send_error_to_user(message, _ask_msg)
+                            down_and_audio._error_message_sent = True
+                            return None
+
+                    # YouTube temporary access block on the media download
+                    # (HTTP 403 from googlevideo after metadata already
+                    # succeeded): "site not supported / add a cookie" advice
+                    # is misleading; show the same localized message the video
+                    # path uses for YT_RATE_LIMITED.
+                    if is_youtube_url(url) and is_temporary_access_block(error_text):
+                        send_error_to_user(
+                            message,
+                            safe_get_messages(user_id).ALWAYS_ASK_YT_RATE_LIMITED_MSG
+                        )
+                        down_and_audio._error_message_sent = True
+                        return None
                     send_error_to_user(
                         message,
                         "<blockquote>Check <a href='https://github.com/chelaxian/tg-ytdlp-bot/wiki/YT_DLP#supported-sites'>here</a> if your site supported</blockquote>\n"
@@ -2060,12 +2175,17 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                         f"────────────────\n"
                         f"❌ <b>Error Code:</b> <code>{error_code}</code>\n"
                         f"📝 <b>Description:</b> {error_description}\n"
-                        f"🔧 <b>Full Error:</b> <code>{error_text}</code>"
+                        f"🔧 <b>Full Error:</b> <code>{html.escape(str(error_text)[:600])}</code>"
                     )
                     down_and_audio._error_message_sent = True
                 return None
             except Exception as e:
                 error_text = str(e)
+                last_audio_error = error_text
+                if is_user_cancelled(error_text):
+                    logger.info(f"[CANCEL] Audio download of {url} aborted by /clean (user request), skipping item")
+                    down_and_audio._error_message_sent = True
+                    return None
                 logger.error(f"Audio download attempt failed: {e}")
                 logger.debug(f"Error message for geo-check in audio: {error_text[:500]}")
                 
@@ -2174,16 +2294,9 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 except Exception as e:
                     logger.warning(f"YouTube thumbnail download failed: {e}")
             
-            # If not YouTube or YouTube thumb not found, try universal thumbnail downloader
-            if not thumbnail_path:
-                try:
-                    universal_thumb_path = os.path.join(user_folder, "universal_thumb.jpg")
-                    if download_universal_thumbnail(url, universal_thumb_path):
-                        if os.path.exists(universal_thumb_path):
-                            thumbnail_path = universal_thumb_path
-                            logger.info(f"Downloaded universal thumbnail: {universal_thumb_path}")
-                except Exception as e:
-                    logger.info(f"Universal thumbnail not available: {e}")
+            # Non-YouTube covers are NOT fetched here any more: the universal downloader
+            # runs a whole second yt-dlp extraction. yt-dlp writes the item's own cover
+            # next to the audio, and the metadata URL is tried after the download.
         except Exception as e:
             logger.warning(f"Thumbnail download failed: {e}")
 
@@ -2191,37 +2304,8 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
         total_playlist_count = None  # Общее количество видео в плейлисте (для преобразования отрицательных индексов)
         has_negative_indices_for_download = False  # Флаг для отрицательных индексов (не используем range_entries_metadata)
         if use_range_download:
-            has_negative_indices_for_download = True  # Для отрицательных индексов скачиваем каждый отдельно
-            # Для отрицательных индексов нужно получить общее количество видео из плейлиста
-            # Делаем предварительный запрос, чтобы получить общее количество видео
-            try:
-                from DOWN_AND_UP.yt_dlp_hook import get_video_formats
-                logger.info(f"Getting total playlist count for negative indices conversion (audio)...")
-                temp_info = get_video_formats(url, user_id, 1, cookies_already_checked, use_proxy, 1)
-                if temp_info and isinstance(temp_info, dict):
-                    if "entries" in temp_info:
-                        total_playlist_count = len(temp_info["entries"])
-                    elif "_playlist_entries" in temp_info:
-                        total_playlist_count = len(temp_info["_playlist_entries"])
-                if total_playlist_count:
-                    logger.info(f"Total playlist count (audio): {total_playlist_count}")
-                    # Преобразуем отрицательные индексы в положительные
-                    # -1 = последнее видео (total_playlist_count), -2 = предпоследнее (total_playlist_count - 1), и т.д.
-                    # Формула: positive_index = total_playlist_count + negative_index + 1
-                    converted_indices = []
-                    for neg_idx in playlist_indices_all:
-                        if neg_idx < 0:
-                            pos_idx = total_playlist_count + neg_idx + 1
-                            converted_indices.append(pos_idx)
-                        else:
-                            converted_indices.append(neg_idx)
-                    # Сортируем в обратном порядке для скачивания от последнего к первому
-                    converted_indices.sort(reverse=True)
-                    playlist_indices_all = converted_indices
-                    logger.info(f"Converted negative indices to positive (audio): {converted_indices}")
-            except Exception as e:
-                logger.warning(f"Failed to get total playlist count for negative indices (audio): {e}, using original indices")
-        
+            has_negative_indices_for_download = True  # each index is downloaded on its own
+
         if use_range_download:
             # Для отрицательных индексов используем весь диапазон сразу
             # Теперь indices_to_download содержит уже преобразованные положительные индексы
@@ -2241,6 +2325,9 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
         range_entries_metadata = None
         current_playlist_items_override = None
         for idx, current_index in enumerate(indices_to_download):
+            if daily_quota.remaining(message, daily_quota.VIDEO) == 0:
+                daily_quota.deny_if_exhausted(message, daily_quota.VIDEO)
+                break
             original_playlist_index = current_index
             playlist_item_index = current_index if is_playlist else current_index + video_start_with
             messages = safe_get_messages(message.chat.id)
@@ -2257,6 +2344,9 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
             did_cookie_retry = False
             did_proxy_retry = False
             did_live_from_start_retry = False
+            did_age_retry = False
+            did_local_file_retry = False
+            last_audio_error = ""
             unknown_error_message_sent = False  # Сбрасываем флаг для каждого нового элемента плейлиста
             down_and_audio._error_message_sent = False  # Сбрасываем флаг для yt-dlp ошибок для каждого нового элемента плейлиста
 
@@ -2272,10 +2362,9 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                     result = None
                     break
             else:
-                if use_range_download:
-                    current_playlist_items_override = f"{video_start_with}:{video_end_with}:-1" if is_reverse_order else f"{video_start_with}:{video_end_with}"
-                else:
-                    current_playlist_items_override = None
+                # one item per call: the old override passed the WHOLE range for every
+                # item, so /audio -1-5 downloaded 5 tracks five times (25 downloads)
+                current_playlist_items_override = None
                 result = try_download_audio(url, playlist_item_index)
                 current_playlist_items_override = None
                 # Для отрицательных индексов не используем range_entries_metadata, скачиваем каждый индекс отдельно
@@ -2292,7 +2381,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                     result = info_dict
             
             # If download failed and it's a YouTube URL, try automatic cookie retry
-            if result is None and is_youtube_url(url) and not did_cookie_retry:
+            if result is None and is_youtube_url(url) and not did_cookie_retry and (not should_abort_retries(last_audio_error) or classify_retryability(last_audio_error) == 'AUTH_REQUIRED'):
                 logger.info(f"Audio download failed for user {user_id}, attempting automatic cookie retry")
                 
                 # Try retry with different cookies
@@ -2309,6 +2398,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                     did_cookie_retry = True
 
             if result is None:
+                _request_failed = True
                 with playlist_errors_lock:
                     error_key = f"{user_id}_{playlist_name}"
                     if error_key not in playlist_errors:
@@ -2335,16 +2425,18 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                         
                         is_hls = ("m3u8" in url.lower())
                         
-                        ytdl_opts = {
-                           'format': download_format,
-                           'postprocessors': [{
+                        # Pinned audio stream: no re-encode (same rule as the main path)
+                        _pinned_pp = [] if (format_override and format_override != 'ba') else [{
                               'key': 'FFmpegExtractAudio',
                               'preferredcodec': audio_format,
                               'preferredquality': '192',
-                           },
-                           {
+                           }]
+                        _pinned_pp.append({
                               'key': 'FFmpegMetadata'
-                           }],
+                           })
+                        ytdl_opts = {
+                           'format': download_format,
+                           'postprocessors': _pinned_pp,
                            'prefer_ffmpeg': True,
                            'extractaudio': True,
                            # Для обратного порядка используем формат START:STOP:-1, иначе просто номер
@@ -2382,7 +2474,8 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                         # Add user's custom yt-dlp arguments
                         # writethumbnail will be set from user_args if user enabled write_thumbnail
                         if user_args:
-                            ytdl_opts.update(user_args)
+                            from COMMANDS.args_cmd import merge_user_ytdlp_args
+                            merge_user_ytdlp_args(ytdl_opts, user_args, skip=('playlist_items',))
                         
                         # Check if we need to use --no-cookies for this domain
                         if is_no_cookie_domain(url):
@@ -2398,17 +2491,25 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                         ytdl_opts = add_pot_to_ytdl_opts(ytdl_opts, url)
                         
                         # Try download with safe filename
-                        with yt_dlp.YoutubeDL(ytdl_opts) as ydl:
+                        with yt_dlp.YoutubeDL(validated_cookie_options(ytdl_opts)) as ydl:
                             info_dict = ydl.extract_info(url, download=False)
                             if "entries" in info_dict:
                                 entries = info_dict["entries"]
                                 if len(entries) > 1:
                                     actual_index = playlist_item_index - 1
-                                    if 0 <= actual_index < len(entries):
+                                    if 0 <= actual_index < len(entries) and entries[actual_index] is not None:
                                         info_dict = entries[actual_index]
                                     else:
-                                        raise Exception(f"Audio index {actual_index + 1} out of range (total {len(entries)})")
+                                        # Empty/missing slot (reverse range past the playlist
+                                        # end): skip it like the main loop, don't abort.
+                                        logger.info(f"[AUDIO RANGE] Safe-filename retry: no entry at index {playlist_item_index} (entries={len(entries)}), skipping")
+                                        send_error_to_user(message, safe_get_messages(user_id).DOWN_UP_NO_CONTENT_FOUND_MSG.format(index=original_playlist_index))
+                                        return "SKIP"
                                 else:
+                                    if not entries or entries[0] is None:
+                                        logger.info(f"[AUDIO RANGE] Safe-filename retry: empty single entry at index {playlist_item_index}, skipping")
+                                        send_error_to_user(message, safe_get_messages(user_id).DOWN_UP_NO_CONTENT_FOUND_MSG.format(index=original_playlist_index))
+                                        return "SKIP"
                                     info_dict = entries[0]
                             
                             # Download with safe filename
@@ -2443,7 +2544,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
             if info_dict is None:
                 logger.error("info_dict is None, cannot proceed with audio processing")
                 # Send specific error message if available
-                if error_text and "Postprocessing" in error_text and "Invalid argument" in error_text:
+                if last_audio_error and "Postprocessing" in last_audio_error and "Invalid argument" in last_audio_error:
                     postprocessing_message = (
                         safe_get_messages(user_id).AUDIO_FILE_PROCESSING_ERROR_INVALID_ARG_MSG +
                         "**Possible causes:**\n"
@@ -2506,7 +2607,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 # If no files found with standard audio extensions, try additional formats
                 if not files:
                     logger.warning(f"No files found with standard audio extensions, trying additional formats")
-                    additional_extensions = ['.mka', '.wma', '.aiff', '.au', '.ra', '.rm', '.3ga', '.amr', '.awb', '.m4b', '.m4p', '.oga', '.spx', '.tta', '.weba']
+                    additional_extensions = ['.mka', '.wma', '.aiff', '.au', '.ra', '.rm', '.3ga', '.amr', '.awb', '.m4b', '.m4p', '.oga', '.spx', '.tta', '.weba', '.webm']
                     files = [fname for fname in allfiles if any(fname.endswith(ext) for ext in additional_extensions)]
                     files.sort()
                     logger.info(f"Found audio files with additional formats: {files}")
@@ -2641,21 +2742,33 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                     logger.info(f"User {user_id} embed_thumbnail enabled (default), looking for thumbnails for audio file: {audio_file}")
                     logger.info(f"User folder contents: {os.listdir(user_folder)}")
                     
-                    # Use pre-downloaded thumbnail if available
+                    # The thumbnail yt-dlp wrote for THIS item (same file stem as the audio)
+                    item_cover = find_item_thumbnail(user_folder, audio_file)
                     cover_path = None
-                    if thumbnail_path and os.path.exists(thumbnail_path):
+                    if is_playlist:
+                        # thumbnail_path belongs to the URL (playlist cover or the list's
+                        # first video), and the folder holds covers of the other items
+                        # (plus our telegram_thumb_N.jpg): only this item's own cover is right.
+                        # Without it, keep what yt-dlp's EmbedThumbnail already embedded.
+                        cover_path = item_cover
+                        if cover_path:
+                            logger.info(f"Using playlist item thumbnail: {cover_path}")
+                    elif thumbnail_path and os.path.exists(thumbnail_path):
                         cover_path = thumbnail_path
                         logger.info(f"Using pre-downloaded thumbnail: {cover_path}")
+                    elif item_cover:
+                        cover_path = item_cover
+                        logger.info(f"Found thumbnail: {cover_path}")
                     else:
-                        # Fallback: look for any thumbnail files (from write_thumbnail)
-                        logger.info("Pre-downloaded thumbnail not found, searching for any thumbnails")
-                        for file in os.listdir(user_folder):
-                            if file.endswith(('.jpg', '.jpeg', '.png', '.webp')) and file != downloaded_file:
-                                thumb_path = os.path.join(user_folder, file)
-                                if os.path.exists(thumb_path):
-                                    cover_path = thumb_path
-                                    logger.info(f"Found thumbnail: {cover_path}")
-                                    break
+                        # last resort, only when yt-dlp left no cover: metadata URL, then extraction
+                        _lazy_cover = os.path.join(user_folder, "universal_thumb.jpg")
+                        try:
+                            if download_thumbnail_from_info(info_dict, _lazy_cover) or \
+                                    download_universal_thumbnail(url, _lazy_cover, user_id):
+                                cover_path = _lazy_cover
+                                logger.info(f"Using fetched thumbnail: {cover_path}")
+                        except Exception as e:
+                            logger.info(f"Universal thumbnail not available: {e}")
                     
                     # Embed cover if found
                     if cover_path and os.path.exists(cover_path):
@@ -2775,8 +2888,9 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                 
                 # Determine if this is NSFW content in private chat (paid media)
                 from HELPERS.porn import is_porn
-                is_nsfw = is_porn(url, "", "", None) or user_forced_nsfw
-                logger.info(f"[FALLBACK] is_porn check for {url}: {is_porn(url, '', '', None)}, user_forced_nsfw: {user_forced_nsfw}, final is_nsfw: {is_nsfw}")
+                _url_nsfw = is_porn(url, "", "", None)
+                is_nsfw = _url_nsfw or user_forced_nsfw
+                logger.info(f"[FALLBACK] is_porn check for {url}: {_url_nsfw}, user_forced_nsfw: {user_forced_nsfw}, final is_nsfw: {is_nsfw}")
                 is_private_chat = getattr(message.chat, "type", None) == enums.ChatType.PRIVATE
                 # Для логирования используем is_nsfw and is_private_chat (без учета админа)
                 # чтобы логирование оставалось как для всех остальных
@@ -2910,6 +3024,13 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                         if proc_msg_id:
                             _stop_upload_logging(user_id, proc_msg_id)
                 
+                if audio_msg and getattr(audio_msg, 'id', None):
+                    _delivery_confirmed = True
+                    daily_quota.record(message, daily_quota.VIDEO)
+                else:
+                    _request_failed = True
+                    raise RuntimeError("[audio_upload] Telegram returned no message")
+
                 # Use already determined content type
                 
                 # Handle different content types according to new logic
@@ -2980,8 +3101,6 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
                         current_video_index = original_playlist_index
                         logger.info(f"down_and_audio: saving to playlist cache: index={current_video_index}, msg_ids={msg_ids}")
                         save_to_playlist_cache(get_clean_playlist_url(url), quality_key, [current_video_index], msg_ids, original_text=message.text or message.caption or "", video_urls_dict=None)
-                        cached_check = get_cached_playlist_videos(get_clean_playlist_url(url), quality_key, [current_video_index])
-                        logger.info(f"Checking the cache immediately after writing: {cached_check}")
                         playlist_indices.append(current_video_index)
                         playlist_msg_ids.extend(msg_ids)  # We use msg_ids instead of forwarded_msgs
                     else:
@@ -3027,15 +3146,18 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
         except Exception as hint_error:
             logger.error(f"Error sending playlist auto-range hint: {hint_error}")
         
-        # Clean up download subdirectory after successful upload
+        # Clean up download subdirectory after successful upload.
+        # Remove THIS task's directory, not the per-user "last Always Ask menu"
+        # directory, and never while another download (e.g. the video of the
+        # same URL) still uses it: the unconditional rmtree here deleted files
+        # of active video downloads (issues #385, #451).
         try:
-            from DOWN_AND_UP.always_ask_menu import get_user_download_dir
-            download_dir = get_user_download_dir(user_id)
-            if download_dir and os.path.exists(download_dir):
-                logger.info(f"Cleaning up download subdirectory after successful audio upload: {download_dir}")
-                import shutil
-                shutil.rmtree(download_dir)
-                logger.info(f"Successfully removed download subdirectory: {download_dir}")
+            from HELPERS.filesystem_hlp import remove_finished_download_dir
+            if _registered_download_dir:
+                release_download_dir(_registered_download_dir)
+                _registered_download_dir = None
+            logger.info(f"Cleaning up download subdirectory after successful audio upload: {user_folder}")
+            remove_finished_download_dir(user_id, user_folder)
         except Exception as cleanup_error:
             logger.error(f"Error cleaning up download subdirectory for user {user_id}: {cleanup_error}")
 
@@ -3049,6 +3171,7 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
             send_to_user(message, safe_get_messages(user_id).DOWNLOAD_TIMEOUT_MSG)
             log_error_to_channel(message, LoggerMsg.DOWNLOAD_TIMEOUT_LOG, url)
         else:
+            _request_failed = True
             logger.error(f"Error in audio download: {e}")
             send_to_user(message, safe_get_messages(user_id).AUDIO_DOWNLOAD_FAILED_MSG.format(error=str(e)))
         # Immediate cleanup on error
@@ -3063,11 +3186,23 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
         except Exception:
             pass
     finally:
+        # Release the download slot first: the cleanup below must not be able to keep it taken.
+        set_active_download(user_id, False)
+        from DOWN_AND_UP.always_ask_menu import record_download_fail, clear_download_fail
+        if _delivery_confirmed:
+            clear_download_fail(user_id, url)
+        elif _request_failed:
+            record_download_fail(user_id, url)
         # Always unregister cancel event to prevent memory leaks
         try:
             unregister_download_cancel_event(user_id, _cancel_ev)
         except Exception:
             pass
+        # Release the in-flight registration of the download directory (#385, #451)
+        if _registered_download_dir:
+            from HELPERS.filesystem_hlp import release_download_dir as _release_dir
+            _release_dir(_registered_download_dir)
+            _registered_download_dir = None
         # Always clean up resources
         stop_anim.set()
         if anim_thread:
@@ -3127,7 +3262,6 @@ def down_and_audio(app, message, url, tags, quality_key=None, playlist_name=None
         except Exception as e:
             logger.error(f"Error cleaning up thumbnails: {e}")
 
-        set_active_download(user_id, False)
         clear_download_start_time(user_id)  # Cleaning the start time
 
         # Clean up temporary files

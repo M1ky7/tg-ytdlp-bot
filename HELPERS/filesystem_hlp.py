@@ -115,9 +115,15 @@ def cleanup_user_temp_files(user_id):
         logger.error(LoggerMsg.FILESYSTEM_ERROR_LISTING_FILES_LOG_MSG.format(user_dir=user_dir, error=e))
         return
     
+    # The user root itself is the fallback download directory: when an
+    # in-flight download writes there, its root-level media must survive
+    # (issues #385, #451). Download subfolders are checked individually below.
+    root_in_use = is_download_dir_in_use(user_dir, include_children=False)
+    if root_in_use:
+        logger.info(f"Skipping root-level cleanup for {user_dir}: an active download uses it")
     try:
         # Clean files in root directory
-        for filename in os.listdir(user_dir):
+        for filename in ([] if root_in_use else os.listdir(user_dir)):
             file_path = os.path.join(user_dir, filename)
             
             # Skip subdirectories (download folders are handled separately)
@@ -152,6 +158,9 @@ def cleanup_user_temp_files(user_id):
 
 def cleanup_media_in_download_folder(folder_path):
     """Clean up media files in download folder, keeping txt, json, jpg, jpeg, png files"""
+    if is_directory_protected(folder_path):
+        logger.info(f"Skipping cleanup of active download directory: {folder_path}")
+        return
     try:
         for root, dirs, files in os.walk(folder_path):
             # Skip subdirectories that are protected (parallel downloads in progress)
@@ -248,7 +257,7 @@ def check_disk_space(path, required_bytes):
     """
     try:
         total, used, free = shutil.disk_usage(path)
-        if free and free < required_bytes:
+        if free < required_bytes:
             logger.warning(
                 f"Not enough disk space. Required: {humanbytes(required_bytes)}, Available: {humanbytes(free)}")
             return False
@@ -262,6 +271,18 @@ def create_directory(path):
     # Create The Directory (And All Intermediate Directories) IF Its Not Exist.
     if not os.path.exists(path):
         os.makedirs(path, exist_ok=True)
+
+
+# Per-user settings that live next to the media in users/<id>/. Media cleanup
+# (the image pre-cleanup calls remove_media() with no `only`) must never delete
+# them: it used to wipe /proxy, /format, /split, /subs, /args, /nsfw... choices
+# on every image download. /clean <name> still removes them via `only=`.
+USER_SETTINGS_FILES = frozenset({
+    'lang.txt', 'tags.txt', 'keyboard.txt', 'logs.txt', 'cookie.txt',
+    'proxy.txt', 'format.txt', 'format_prefs.json', 'split.txt', 'mediainfo.txt',
+    'subs.txt', 'subs_auto.txt', 'subs_always_ask.txt', 'args.txt', 'nsfw_blur.txt',
+    'link_mode.txt', 'dubs.txt', 'flood_wait.txt',
+})
 
 
 # Remove All User Media Files
@@ -297,13 +318,16 @@ def remove_media(message, only=None, force_clean=False):
         '.txt', '.ts', '.m3u8', '.webm', '.wmv', '.avi', '.mpeg', '.wav',
         '.json', '.jsonl', '.srt', '.vtt', '.ass', '.ssa',
     ]
-    protected_txt_files = {'logs.txt', 'tags.txt', 'keyboard.txt', 'lang.txt', 'cookie.txt'}
+    protected_files = USER_SETTINGS_FILES
 
     def _remove_matching_files(file_list):
+        if is_download_dir_in_use(dir, include_children=False):
+            logger.info(f"Skipping removal of media in active download directory: {dir}")
+            return
         for extension in file_extensions:
             files = [f for f in file_list if f.endswith(extension)]
             for file in files:
-                if extension == '.txt' and file in protected_txt_files:
+                if file in protected_files:
                     continue
                 # Skip incomplete download artifacts (.part / .ytdl): removing them
                 # mid-download causes "Unable to rename .part" / Errno 2 race conditions
@@ -369,7 +393,12 @@ def _truncate_name(name, ext, max_total):
     ext_bytes = _byte_len(ext)
     max_name_bytes = max_total - ext_bytes
     if max_name_bytes <= 0:
-        return ext
+        # The extension alone does not fit: never return it unchanged (it may be
+        # a long unsanitized tail), cut it to the byte budget instead.
+        ext_cut = ext
+        while _byte_len(ext_cut) > max_total and ext_cut:
+            ext_cut = ext_cut[:-1]
+        return ext_cut
 
     # Trim character-by-character until the byte budget is met (avoids splitting
     # a multi-byte UTF-8 sequence).
@@ -378,6 +407,27 @@ def _truncate_name(name, ext, max_total):
         truncated = truncated[:-1]
 
     return truncated + ext
+
+
+# A real file extension: dot + 1-8 ASCII letters/digits (".mp4", ".webm", ".jpeg").
+_REAL_EXT_RE = re.compile(r'\.[A-Za-z0-9]{1,8}')
+
+
+def _split_name_ext(filename):
+    """Split a name into (stem, extension) treating only a real extension as one.
+
+    os.path.splitext cuts at the LAST dot, so a title or caption such as
+    "... atmosphere. This is #tag1 #tag2 | Song" gets the whole tail
+    ". This is #tag1 #tag2 | Song" as its "extension". That tail was never
+    sanitized and, when longer than the byte budget, was returned as the file
+    name: yt-dlp then wrote "<tail>.jpg" and failed with Errno 36 (Facebook
+    reel with a long hashtag caption, 2026-11-05). A suffix that is not a
+    plain short alphanumeric extension is part of the name.
+    """
+    name, ext = os.path.splitext(filename)
+    if ext and not _REAL_EXT_RE.fullmatch(ext):
+        return filename, ''
+    return name, ext
 
 
 def _byte_len(text):
@@ -427,7 +477,7 @@ def sanitize_filename(filename, max_length=150):
     if filename is None:
         return "untitled"
 
-    name, ext = os.path.splitext(filename)
+    name, ext = _split_name_ext(filename)
     name = _clean_unicode_name(name)
 
     # Remove invalid filesystem characters
@@ -450,7 +500,7 @@ def sanitize_filename_strict(filename, max_length=100):
     if filename is None:
         return "untitled"
 
-    name, ext = os.path.splitext(filename)
+    name, ext = _split_name_ext(filename)
     name = unicodedata.normalize("NFKC", name)
 
     # Strip diacritics/accent marks: ó→o, ñ→n, í→i, á→a, etc.
@@ -521,11 +571,142 @@ def remove_protection_file(directory_path):
 
 def is_directory_protected(directory_path):
     """
-    Check if directory is protected by do_not_delete_me file.
+    Check if directory is protected: either by a do_not_delete_me file or
+    because an in-flight download (this process) uses it or a subdirectory
+    of it (issues #385, #451).
     """
+    if is_download_dir_in_use(directory_path):
+        return True
     try:
         protection_file = os.path.join(directory_path, "do_not_delete_me")
         return os.path.exists(protection_file)
     except Exception as e:
         logger.error(LoggerMsg.FILESYSTEM_ERROR_CHECKING_PROTECTION_FILE_LOG_MSG.format(directory_path=directory_path, error=e))
         return False
+
+
+# ---------------------------------------------------------------------------
+# In-process registry of download directories used by in-flight downloads
+# (issues #385, #451).
+# ---------------------------------------------------------------------------
+# The do_not_delete_me marker is only created for parallel-allowed chats
+# (admins / groups) and is a single non-refcounted file, yet every user may
+# run up to MAX_CONCURRENT_DOWNLOADS tasks, and video + audio for the same
+# URL share one downloads/<url> directory. A finishing task's pre-cleanup,
+# post-upload rmtree or cleanup_user_temp_files() therefore deleted the files
+# of another task that was still downloading/merging/splitting/sending:
+# "unable to open for writing: [Errno 2]", "Unable to rename file: [Errno 2]",
+# "Split part file not found", "Video file not found". Every download task
+# registers its directory here for its whole lifetime; all cleanup paths
+# consult is_directory_protected(), which honours this registry.
+_ACTIVE_DOWNLOAD_DIRS = {}  # {normalized abs path: refcount}
+_ACTIVE_DOWNLOAD_DIRS_LOCK = threading.Lock()
+
+
+def _download_dir_key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def acquire_download_dir(path):
+    """Register path as used by an in-flight download.
+
+    Returns the number of OTHER in-flight downloads already using exactly this
+    directory (0 means the caller is the only user and may pre-clean it).
+    """
+    key = _download_dir_key(path)
+    with _ACTIVE_DOWNLOAD_DIRS_LOCK:
+        others = _ACTIVE_DOWNLOAD_DIRS.get(key, 0)
+        _ACTIVE_DOWNLOAD_DIRS[key] = others + 1
+    return others
+
+
+def release_download_dir(path):
+    """Drop one registration of path made by acquire_download_dir()."""
+    key = _download_dir_key(path)
+    with _ACTIVE_DOWNLOAD_DIRS_LOCK:
+        count = _ACTIVE_DOWNLOAD_DIRS.get(key, 0)
+        if count <= 1:
+            _ACTIVE_DOWNLOAD_DIRS.pop(key, None)
+        else:
+            _ACTIVE_DOWNLOAD_DIRS[key] = count - 1
+
+
+
+
+def fork_download_dir_if_busy(download_dir, other_users, _max_tries=64):
+    """Give a task that found its directory already busy a directory of its own.
+
+    acquire_download_dir() tells the caller how many OTHER in-flight tasks use
+    the same downloads/<url> directory (a double tap on an Always Ask quality
+    button, or two qualities chosen in a row). Sharing it lets two yt-dlp runs
+    write the same outtmpl: one renames the .part away and the other dies with
+    "FileNotFoundError: [Errno 2]" (DE 2026-12-01 16:57 and 17:47 UTC). The
+    registry only protected cleanup, never the download itself.
+
+    Returns ``download_dir`` unchanged when ``other_users == 0`` (the task is
+    alone). Otherwise it creates a sibling ``<name>-N`` (atomic mkdir with a
+    bounded retry, so concurrent forks cannot pick the same N), moves THIS
+    task's registration to the new directory and copies the small per-task
+    inputs the downloader reads from its own directory (cookie.txt,
+    ask_formats.json). The shared directory is left untouched for its owner.
+    """
+    if not download_dir or not other_users:
+        return download_dir
+    download_dir = os.fspath(download_dir)
+    base = download_dir.rstrip(os.sep)
+    new_dir = None
+    for i in range(1, max(1, int(_max_tries)) + 1):
+        candidate = f"{base}-{i}"
+        try:
+            os.mkdir(candidate)
+        except FileExistsError:
+            continue
+        new_dir = candidate
+        break
+    if new_dir is None:
+        logger.warning(f"fork_download_dir_if_busy: no free sibling for {download_dir}, sharing it")
+        return download_dir
+    release_download_dir(download_dir)
+    acquire_download_dir(new_dir)
+    for name in ("cookie.txt", "ask_formats.json"):
+        try:
+            src = os.path.join(download_dir, name)
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(new_dir, name))
+        except OSError as e:
+            logger.warning(f"fork_download_dir_if_busy: could not copy {name}: {e}")
+    logger.info(f"Download directory busy with another in-flight task, using own directory: {new_dir}")
+    return new_dir
+def is_download_dir_in_use(path, include_children=True):
+    """True if an in-flight download uses path (or, by default, a directory
+    inside it, so that removing path would delete the active download)."""
+    key = _download_dir_key(path)
+    prefix = key.rstrip(os.sep) + os.sep
+    with _ACTIVE_DOWNLOAD_DIRS_LOCK:
+        if key in _ACTIVE_DOWNLOAD_DIRS:
+            return True
+        if include_children:
+            return any(k.startswith(prefix) for k in _ACTIVE_DOWNLOAD_DIRS)
+    return False
+
+
+def remove_finished_download_dir(user_id, download_dir):
+    """Remove a task's own downloads/<name> directory after a successful upload.
+
+    Never removes the user root or anything outside users/<id>/downloads/, and
+    never a directory still used by another in-flight download (the caller
+    must release its own registration first).
+    """
+    if not download_dir or not os.path.isdir(download_dir):
+        return False
+    downloads_root = _download_dir_key(os.path.join("users", str(user_id), "downloads"))
+    key = _download_dir_key(download_dir)
+    if not key.startswith(downloads_root.rstrip(os.sep) + os.sep):
+        logger.info(f"Not removing {download_dir}: outside {downloads_root}")
+        return False
+    if is_directory_protected(download_dir):
+        logger.info(f"Skipping directory cleanup: {download_dir} is still used by another download")
+        return False
+    shutil.rmtree(download_dir)
+    logger.info(f"Successfully removed download subdirectory: {download_dir}")
+    return True

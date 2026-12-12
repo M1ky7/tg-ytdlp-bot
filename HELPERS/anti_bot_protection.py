@@ -225,6 +225,30 @@ def _load_from_disk():
 # ── Background ban executor ──────────────────────────────────────────────
 
 _ban_pool = ThreadPoolExecutor(max_workers=_BAN_POOL_SIZE, thread_name_prefix="antiban")
+_pending_bans = set()
+_pending_bans_lock = threading.Lock()
+
+
+def _submit_ban_task(user_id: int, task):
+    """Avoid queuing the same ban repeatedly while its side effects run."""
+    with _pending_bans_lock:
+        if user_id in _pending_bans:
+            return
+        _pending_bans.add(user_id)
+
+    def run():
+        try:
+            task()
+        finally:
+            with _pending_bans_lock:
+                _pending_bans.discard(user_id)
+
+    try:
+        _ban_pool.submit(run)
+    except Exception:
+        with _pending_bans_lock:
+            _pending_bans.discard(user_id)
+        raise
 
 
 def _do_ban_async(user_id: int, reason: str):
@@ -237,8 +261,8 @@ def _do_ban_async(user_id: int, reason: str):
             logger.error(f"Failed to block user {user_id}: {exc}")
 
         try:
-            use_firebase = getattr(Config, 'USE_FIREBASE', True)
-            if not use_firebase:
+            from DATABASE.db_mode import is_json
+            if is_json():
                 from DATABASE.cache_db import firebase_cache, _sync_local_cache_to_file
                 if "bot" not in firebase_cache:
                     firebase_cache["bot"] = {}
@@ -269,7 +293,7 @@ def _do_ban_async(user_id: int, reason: str):
         except Exception as exc:
             logger.error(f"Failed to notify admins about {user_id}: {exc}")
 
-    _ban_pool.submit(_task)
+    _submit_ban_task(user_id, _task)
 
 
 # ── Lazy cleanup helpers ─────────────────────────────────────────────────
@@ -505,40 +529,87 @@ def _run_async(coro, timeout=30):
     ``asyncio.run_coroutine_threadsafe`` and blocks until completion.
     """
     import asyncio
-    try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            future = asyncio.run_coroutine_threadsafe(coro, loop)
+    import concurrent.futures
+    import inspect
+    if not inspect.isawaitable(coro):
+        # pyrogram.sync already ran the call synchronously and returned its result
+        return coro
+    app = get_app()
+    loop = getattr(app, 'loop', None)
+    if loop is None:
+        try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            loop = None
+    if loop is not None and loop.is_running():
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if current_loop is loop:
+            coro.close()
+            raise RuntimeError('Blocking channel ban cannot run on the Pyrogram event-loop thread')
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
             return future.result(timeout=timeout)
-        else:
-            return asyncio.run(coro)
-    except RuntimeError:
-        return asyncio.run(coro)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise
+    # Worker threads have no default loop; still enforce the per-call timeout.
+    async def _bounded():
+        return await asyncio.wait_for(coro, timeout=timeout)
+    return asyncio.run(_bounded())
 
 
-def _run_async_retry(make_coro, timeout=30, attempts=2, backoff=2.0, what=""):
-    """Run an async Pyrogram call with a bounded retry on TimeoutError.
+# Channel-ban retry policy (issue #463): during sustained Telegram DC
+# degradation one retry after 2s was not enough (both attempts timed out), so
+# use 3 attempts with exponential backoff (2s, 8s).
+_CHANNEL_BAN_ATTEMPTS = 3
+_CHANNEL_BAN_BACKOFF = 2.0
+_CHANNEL_BAN_BACKOFF_FACTOR = 4.0
+def _is_timeout_error(exc: BaseException) -> bool:
+    import asyncio
+    import concurrent.futures as _cf
+    return isinstance(exc, (TimeoutError, _cf.TimeoutError, asyncio.TimeoutError))
+
+
+def _pyro_coro(app, name, *args, **kwargs):
+    """Return a real coroutine for a Pyrogram Client method.
+
+    pyrogram.sync wraps every method: from a worker thread the wrapper blocks
+    on the main loop itself (no timeout) and returns the *result*, so the
+    per-call timeout/retry of ``_run_async`` would never apply. Calling the
+    original coroutine function (kept by functools.wraps) avoids that.
+    """
+    method = getattr(type(app), name)
+    original = getattr(method, '__wrapped__', None)
+    if original is None:
+        return getattr(app, name)(*args, **kwargs)
+    return original(app, *args, **kwargs)
+
+
+def _run_async_retry(make_coro, timeout=30, attempts=_CHANNEL_BAN_ATTEMPTS,
+                     backoff=_CHANNEL_BAN_BACKOFF, factor=_CHANNEL_BAN_BACKOFF_FACTOR, what=""):
+    """Run an async Pyrogram call with bounded exponential-backoff retries on timeout.
 
     Network degradation (e.g. Telegram DC timeouts) can make a single MTProto
-    call time out even though the call itself is valid; one retry with a short
-    backoff recovers most of these instead of failing the permission check /
-    ban (issue #463: 12 TimeoutErrors per 24h on DE).
+    call time out even though the call itself is valid (issue #463). Each
+    attempt gets a freshly created coroutine; non-timeout errors propagate
+    immediately. After the last attempt the timeout error is re-raised.
     """
-    import concurrent.futures as _cf
-    last_exc = None
+    delay = backoff
     for attempt in range(1, attempts + 1):
         try:
             return _run_async(make_coro(), timeout=timeout)
-        except (TimeoutError, _cf.TimeoutError) as exc:
-            last_exc = exc
+        except TimeoutError:
             if attempt >= attempts:
-                break
+                raise
             logger.warning(
                 f"[CHANNEL_BAN] Timeout during {what or 'Pyrogram call'} "
-                f"(attempt {attempt}/{attempts}), retrying in {backoff}s"
+                f"(attempt {attempt}/{attempts}), retrying in {delay:.0f}s"
             )
-            time.sleep(backoff)
-    raise last_exc
+            time.sleep(delay)
+            delay *= factor
 
 
 def ban_user_from_channel(user_id: int, reason: str = "manual"):
@@ -565,7 +636,7 @@ def ban_user_from_channel(user_id: int, reason: str = "manual"):
         try:
             from pyrogram.enums import ChatMemberStatus
             bot_member = _run_async_retry(
-                lambda: app.get_chat_member(subscribe_channel, "me"),
+                lambda: _pyro_coro(app, "get_chat_member", subscribe_channel, "me"),
                 what="bot permission check",
             )
             logger.info(f"[CHANNEL_BAN] Bot status in channel: {bot_member.status}")
@@ -585,11 +656,18 @@ def ban_user_from_channel(user_id: int, reason: str = "manual"):
                     )
                     return
         except Exception as check_error:
-            logger.error(f"[CHANNEL_BAN] Failed to check bot permissions in channel: {check_error}")
+            if _is_timeout_error(check_error):
+                # Transient: the ban call itself will tell whether we have rights
+                logger.warning(
+                    f"[CHANNEL_BAN] Bot permission check in channel {subscribe_channel} timed out "
+                    f"after {_CHANNEL_BAN_ATTEMPTS} attempts, proceeding with ban attempt"
+                )
+            else:
+                logger.error(f"[CHANNEL_BAN] Failed to check bot permissions in channel {subscribe_channel}: {type(check_error).__name__}: {check_error}")
 
         try:
             user_member = _run_async_retry(
-                lambda: app.get_chat_member(subscribe_channel, user_id),
+                lambda: _pyro_coro(app, "get_chat_member", subscribe_channel, user_id),
                 what="user membership check",
             )
             logger.info(f"[CHANNEL_BAN] User {user_id} status in channel: {user_member.status}")
@@ -608,10 +686,14 @@ def ban_user_from_channel(user_id: int, reason: str = "manual"):
         try:
             logger.info(f"[CHANNEL_BAN] Calling ban_chat_member for user {user_id} in channel {subscribe_channel}")
             result = _run_async_retry(
-                lambda: app.ban_chat_member(
+                lambda: _pyro_coro(
+                    app, "ban_chat_member",
                     chat_id=subscribe_channel,
                     user_id=user_id,
-                    until_date=0,
+                    # until_date=0 is falsy: pyrogram's datetime_to_timestamp() turns it
+                    # into None and ChatBannedRights serialization then crashes with
+                    # AttributeError ('NoneType' object has no attribute 'to_bytes').
+                    # Default (until_date=None) means ban forever - use that instead.
                 ),
                 what="ban_chat_member",
             )
@@ -620,6 +702,17 @@ def ban_user_from_channel(user_id: int, reason: str = "manual"):
         except Exception as e:
             error_msg = str(e)
             error_type = type(e).__name__
+
+            if _is_timeout_error(e):
+                # Distinct final-failure event so persistent DC degradation is
+                # visible instead of looking like a single timeout (issue #463)
+                logger.error(
+                    f"[CHANNEL_BAN] BAN_FAILED_TIMEOUT: ban_chat_member for user {user_id} in channel "
+                    f"{subscribe_channel} timed out after {_CHANNEL_BAN_ATTEMPTS} attempts"
+
+                )
+                return
+
             logger.error(f"[CHANNEL_BAN] Exception type: {error_type}, message: {error_msg}")
 
             if "CHAT_ADMIN_REQUIRED" in error_msg or "not enough rights" in error_msg.lower() or "ADMIN_RIGHTS_REQUIRED" in error_msg:
@@ -672,6 +765,35 @@ def _notify_admins(user_id: int, reason: str):
 
 # ── Public API ───────────────────────────────────────────────────────────
 
+def _is_group_chat(user_id: int) -> bool:
+    """Groups/channels have negative chat ids. All their members share one id here,
+    so per-user detectors (24/7 activity, duplicates, flood) would ban the whole chat."""
+    try:
+        return int(user_id) < 0
+    except (TypeError, ValueError):
+        return False
+
+
+def reset_user_state(user_id: int) -> None:
+    """Forget a user's anti-bot history (call when an admin unblocks the user).
+
+    Without this the old url/message/command/activity history survives the unblock
+    and the very next message triggers the same ban again."""
+    try:
+        ud = _registry.get(int(user_id))
+    except (TypeError, ValueError):
+        return
+    if ud is None:
+        return
+    with ud.lock:
+        ud.url_history.clear()
+        ud.command_history.clear()
+        ud.message_history.clear()
+        ud.message_timestamps.clear()
+        ud.activity_hours.clear()
+    _dirty.set()
+
+
 def record_user_activity(user_id: int, is_admin: bool = False, message_text: Optional[str] = None):
     """
     Record user activity.  Called for every incoming message.
@@ -679,6 +801,8 @@ def record_user_activity(user_id: int, is_admin: bool = False, message_text: Opt
     Fast path: acquires only the per-user lock, no I/O.
     """
     if is_admin and LimitsConfig.TURN_OFF_LIMITS_FOR_ADMINS:
+        return
+    if _is_group_chat(user_id):
         return
     if not LimitsConfig.ANTI_BOT_PROTECTION_ENABLED:
         return
@@ -710,6 +834,8 @@ def check_and_ban_user(
     to a background pool so this function returns immediately.
     """
     if is_admin and LimitsConfig.TURN_OFF_LIMITS_FOR_ADMINS:
+        return (False, None)
+    if _is_group_chat(user_id):
         return (False, None)
     if not LimitsConfig.ANTI_BOT_PROTECTION_ENABLED:
         return (False, None)
